@@ -38,7 +38,8 @@ def reference(q, w, v_cache, block_table, seq_lens, inv_freq, pos_offset, sm_sca
 INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
 
-def run(B, Hq, Hkv, seq_lens, layout, dtype, PAGE=32, tokens_per_split=64, seed=0, ref_pos_shift=0):
+def run(B, Hq, Hkv, seq_lens, layout, dtype, PAGE=32, tokens_per_split=64, seed=0, ref_pos_shift=0,
+        max_seq_len=None):
     torch.manual_seed(seed)
     D, n_pairs, base = 512, 64, 1_000_000.0
     if layout == LAYOUT_HALF_SPLIT:   # HF "proportional": exponent over full head_dim
@@ -60,7 +61,7 @@ def run(B, Hq, Hkv, seq_lens, layout, dtype, PAGE=32, tokens_per_split=64, seed=
     out = kv_shared_decode(q.to(dev), w.to(dev), v_cache.to(dev), block_table.to(dev),
                            seq_lens_t.to(dev), inv_freq.to(dev), pos_offset=pos_offset.to(dev),
                            sm_scale=sm_scale, layout=layout, block_n=16,
-                           tokens_per_split=tokens_per_split).float().cpu()
+                           tokens_per_split=tokens_per_split, max_seq_len=max_seq_len).float().cpu()
     ref = reference(q, w, v_cache, block_table, seq_lens_t, inv_freq, pos_offset + ref_pos_shift,
                     sm_scale, layout)
     err = (out - ref).abs().max().item()
@@ -77,6 +78,9 @@ if __name__ == "__main__":
         run(3, 4, 4, [1, 130, 96], LAYOUT_HALF_SPLIT, torch.float16),    # 1-token seq, empty splits
         run(2, 8, 2, [150, 33], LAYOUT_LEADING, torch.float16),          # other p-RoPE layout
         run(1, 32, 4, [1000], LAYOUT_HALF_SPLIT, torch.float16, PAGE=64, tokens_per_split=256),
+        # automatic split sizing + caller-provided max_seq_len (no GPU->CPU sync)
+        run(2, 32, 4, [3000, 700], LAYOUT_HALF_SPLIT, torch.float16, PAGE=64, tokens_per_split=None,
+            max_seq_len=3000),
     ]
     if INTERPRET:
         # Triton's CPU interpreter computes bf16 tl.dot incorrectly (even a bare 16x16 dot),

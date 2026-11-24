@@ -30,7 +30,7 @@ for B, Hq, Hkv, L in shapes:
     lens = torch.full((B,), L, device=dev, dtype=torch.int32)
     q = torch.randn(B, Hq, D, device=dev, dtype=dt)
     w = torch.ones(D, device=dev, dtype=dt)
-    fn = lambda: kv_shared_decode(q, w, v_cache, bt, lens, inv_freq, tokens_per_split=1024)
+    fn = lambda: kv_shared_decode(q, w, v_cache, bt, lens, inv_freq, max_seq_len=L)
     ms = triton.testing.do_bench(fn)
     gbps = v_cache.numel() * v_cache.element_size() / ms / 1e6
     line = (f"B={B:3d} L={L:6d}  fused(512 vals) {ms:7.3f} ms  {gbps:6.0f} GB/s   |  ")

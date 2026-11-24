@@ -3,20 +3,26 @@ Fused decode attention for Gemma-4-style K=V global layers, storing ONLY v (512 
 
 Model math (per KV head, head_dim D=512, partial RoPE p=0.25 -> 128 rotated dims = 64 pairs):
     v_j = RMSNorm(W_k x_j)                    (no learned scale)        <- the ONLY thing in the KV cache
-    k_j = RoPE(w ⊙ v_j, pos_j)                (rotates 64 pairs, the other 384 dims pass through)
+    k_j = RoPE(w ⊙ v_j, pos_j)                (rotates 64 pairs (a_i, b_i); the other 384 dims pass through)
     o   = softmax(q · k_j * scale) @ v_j
 
-Key trick used here ("move the permutation to the query"):
-    RoPE(x)_d = x_d * C_jd + rot_half(x)_d * S_jd      with C=1, S=0 on unrotated dims.
-    rot_half is a signed permutation P, so  q·(P x ⊙ S) = (Pᵀq)·(x ⊙ S).
-    Hence, with x = w ⊙ v:
-        q·k_j = (q⊙w) · (C_j ⊙ v_j)  +  (q̂⊙w) · (S_j ⊙ v_j),     q̂ = Pᵀ q
-    q⊙w and q̂⊙w are computed ONCE per decode step (per query head).  Inside the loop over cached
-    tokens the kernel only does element-wise multiplies by cos/sin (broadcast, no register shuffles),
-    then two tensor-core dots, then reuses the very same v tile for P@V.
+The rotated pairs live in two contiguous 64-wide blocks of the head:
+    block A = dims [0, 64)        block B = dims [ROT_B, ROT_B + 64)
+    (ROT_B = 256 for HF "proportional" p-RoPE used by Gemma 4 global layers; 64 for GPT-NeoX-style partial RoPE)
+Pair i is (A_i, B_i), so in two [BLOCK_N, 64] tiles the partners sit at the SAME register position:
+the rotation is purely element-wise, no permutation/shuffle is needed.
+
+The logit is split into an unrotated part and a rotated part:
+    q·k_j = (q ⊙ w ⊙ 1_U) · v_j                       (one K=512 dot on the raw v tile; rotated dims of q zeroed)
+          + q_A · k_A  +  q_B · k_B                     (two K=64 dots)
+    k_A = (w_A⊙v_A) cos - (w_B⊙v_B) sin,   k_B = (w_B⊙v_B) cos + (w_A⊙v_A) sin
+cos/sin for the 16-64 tokens of a tile come from the angle-addition formula:
+    angle(n0 + t) = angle(n0) + angle(t)   ->  64 sin + 64 cos per TILE (not per token) + 4 FMAs per element.
+The same raw v tile then feeds P @ V.
 
 Cache layout (vLLM-style paged): cache[num_pages, PAGE_SIZE, H_kv, D], block_table[B, max_pages].
 """
+import functools
 import math
 import torch
 import triton
@@ -28,22 +34,24 @@ LAYOUT_LEADING = 1      # pairs (i, i + R/2) inside the first R dims (GPT-NeoX p
 
 @triton.jit
 def _kv_shared_decode_split_kernel(
-    QW, QHW,                      # [B, Hq, D]  q⊙w and q̂⊙w  (fp16/bf16)
+    Q,                            # [B, Hq, D]  decode query, already RoPE'd at the query position
+    W,                            # [D]         k-norm weight (effective multiplier)
     Cache,                        # [P, PAGE, Hkv, D]  holds only v
     BlockTable,                   # [B, max_pages] int32
     SeqLens,                      # [B] int32
-    PosOffset,                    # [B] int32: RoPE position of cache slot 0 (0 unless left-padded etc.)
+    PosOffset,                    # [B] int32: RoPE position of cache slot 0
     InvFreq,                      # [N_PAIRS] fp32
     PartAcc, PartM, PartL,        # [B, Hq, NSPLIT, D], [B, Hq, NSPLIT], [B, Hq, NSPLIT]  fp32
     qk_scale,                     # sm_scale * log2(e)
+    tokens_per_split,             # runtime, multiple of BLOCK_N
     s_qb, s_qh,
     s_cp, s_cs, s_ch,
     s_bt,
     s_ab, s_ah, s_as,
     s_mb, s_mh,
     H_KV: tl.constexpr, G: tl.constexpr, G_PAD: tl.constexpr,
-    D: tl.constexpr, N_PAIRS: tl.constexpr, LAYOUT: tl.constexpr,
-    PAGE: tl.constexpr, BLOCK_N: tl.constexpr, TOKENS_PER_SPLIT: tl.constexpr,
+    D: tl.constexpr, N_PAIRS: tl.constexpr, ROT_B: tl.constexpr,
+    PAGE: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     pid_bh = tl.program_id(0)
     pid_s = tl.program_id(1)
@@ -52,27 +60,30 @@ def _kv_shared_decode_split_kernel(
 
     seq_len = tl.load(SeqLens + b)
     pos_off = tl.load(PosOffset + b)
-    start = pid_s * TOKENS_PER_SPLIT
-    end = tl.minimum(start + TOKENS_PER_SPLIT, seq_len)
+    start = pid_s * tokens_per_split
+    end = tl.minimum(start + tokens_per_split, seq_len)
 
-    # ---- per-step query prep (all G query heads that share this KV head: GQA => v read once for all) --
+    # ---- once per program: query prep for the G query heads sharing this KV head (GQA) ----------------
     offs_g = tl.arange(0, G_PAD)
     mask_g = offs_g < G
     offs_d = tl.arange(0, D)
+    offs_r = tl.arange(0, N_PAIRS)
     qh = kvh * G + offs_g
-    q_off = b * s_qb + qh[:, None] * s_qh + offs_d[None, :]
-    qw = tl.load(QW + q_off, mask=mask_g[:, None], other=0.0)       # [G_PAD, D]
-    qhw = tl.load(QHW + q_off, mask=mask_g[:, None], other=0.0)     # [G_PAD, D]
-
-    # ---- which 64-wide chunks of the 512-dim vector are rotary (compile-time pattern) ----------------
-    N_CHUNK: tl.constexpr = D // N_PAIRS
-    chunk = tl.arange(0, N_CHUNK)
-    if LAYOUT == 0:
-        is_rot = (chunk % (N_CHUNK // 2)) == 0          # chunks 0 and N_CHUNK/2
-    else:
-        is_rot = chunk < 2                              # chunks 0 and 1
-    is_rot3 = is_rot[None, :, None]                     # [1, N_CHUNK, 1]
-    inv_freq = tl.load(InvFreq + tl.arange(0, N_PAIRS))  # [N_PAIRS]
+    q_row = Q + b * s_qb + qh[:, None] * s_qh
+    w = tl.load(W + offs_d).to(tl.float32)
+    q = tl.load(q_row + offs_d[None, :], mask=mask_g[:, None], other=0.0).to(tl.float32)
+    is_rot = (offs_d < N_PAIRS) | ((offs_d >= ROT_B) & (offs_d < ROT_B + N_PAIRS))
+    dtype = Cache.dtype.element_ty
+    q_u = tl.where(is_rot[None, :], 0.0, q * w[None, :]).to(dtype)                    # [G_PAD, D]
+    q_a = tl.load(q_row + offs_r[None, :], mask=mask_g[:, None], other=0.0).to(dtype)  # [G_PAD, 64]
+    q_b = tl.load(q_row + ROT_B + offs_r[None, :], mask=mask_g[:, None], other=0.0).to(dtype)
+    w_a = tl.load(W + offs_r).to(tl.float32)
+    w_b = tl.load(W + ROT_B + offs_r).to(tl.float32)
+    inv_freq = tl.load(InvFreq + offs_r)
+    # in-tile rotation table: angle(t) for t = 0..BLOCK_N-1
+    t_ang = tl.arange(0, BLOCK_N).to(tl.float32)[:, None] * inv_freq[None, :]          # [BLOCK_N, 64]
+    cos_t = tl.cos(t_ang)
+    sin_t = tl.sin(t_ang)
 
     m_i = tl.full([G_PAD], float("-inf"), tl.float32)
     l_i = tl.zeros([G_PAD], tl.float32)
@@ -82,35 +93,42 @@ def _kv_shared_decode_split_kernel(
     for n0 in range(start, end, BLOCK_N):
         tok = n0 + offs_n
         mask_n = tok < end
-        # tile never crosses a page (PAGE % BLOCK_N == 0, n0 % BLOCK_N == 0) -> one scalar lookup
+        # a tile never crosses a page (PAGE % BLOCK_N == 0, n0 % BLOCK_N == 0) -> one scalar lookup
         page = tl.load(BlockTable + b * s_bt + n0 // PAGE).to(tl.int64)
-        slot = tok % PAGE
-        v_ptr = Cache + page * s_cp + slot[:, None] * s_cs + kvh * s_ch + offs_d[None, :]
+        row = Cache + page * s_cp + (tok % PAGE)[:, None] * s_cs + kvh * s_ch
 
-        # (1) the ONLY HBM read for this tile: 512 values per token
-        v = tl.load(v_ptr, mask=mask_n[:, None], other=0.0)          # [BLOCK_N, D]
+        # (1) the only HBM traffic for this tile: 512 values per token.  The two 64-wide rotary blocks
+        #     are re-read from the same, just-fetched cache lines (L2 hits, no extra HBM bytes).
+        v = tl.load(row + offs_d[None, :], mask=mask_n[:, None], other=0.0)                 # [BN, 512]
+        v_a = tl.load(row + offs_r[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        v_b = tl.load(row + ROT_B + offs_r[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        # (2) key reconstruction in registers: 64 sin + 64 cos per token, broadcast over the chunk axis
-        pos = (tok + pos_off).to(tl.float32)
-        ang = pos[:, None] * inv_freq[None, :]                        # [BLOCK_N, N_PAIRS]
-        cos3 = tl.where(is_rot3, tl.cos(ang)[:, None, :], 1.0)       # [BLOCK_N, N_CHUNK, N_PAIRS]
-        sin3 = tl.where(is_rot3, tl.sin(ang)[:, None, :], 0.0)
-        v3 = tl.reshape(v.to(tl.float32), [BLOCK_N, N_CHUNK, N_PAIRS])
-        kc = tl.reshape(v3 * cos3, [BLOCK_N, D]).to(v.dtype)
-        ks = tl.reshape(v3 * sin3, [BLOCK_N, D]).to(v.dtype)
+        # (2) rebuild the 128 rotary key dims in registers.  cos/sin via angle addition.
+        base = (n0 + pos_off).to(tl.float32) * inv_freq                                     # [64]
+        cb = tl.cos(base)[None, :]
+        sb = tl.sin(base)[None, :]
+        c = cb * cos_t - sb * sin_t
+        s = sb * cos_t + cb * sin_t
+        x_a = v_a * w_a[None, :]
+        x_b = v_b * w_b[None, :]
+        k_a = (x_a * c - x_b * s).to(dtype)
+        k_b = (x_b * c + x_a * s).to(dtype)
 
-        # (3) fused logits: (q⊙w)·(C⊙v) + (q̂⊙w)·(S⊙v)  ==  q · RoPE(w⊙v, pos_j)
-        s = tl.dot(qw, tl.trans(kc)) + tl.dot(qhw, tl.trans(ks))     # [G_PAD, BLOCK_N] fp32
-        s = s * qk_scale
-        s = tl.where(mask_n[None, :], s, float("-inf"))
+        # (3) fused logits: unrotated part on the raw tile + rotated part on the rebuilt key blocks
+        qk = tl.dot(q_u, tl.trans(v))
+        qk = tl.dot(q_a, tl.trans(k_a), qk)
+        qk = tl.dot(q_b, tl.trans(k_b), qk)
+        qk = qk * qk_scale
+        qk = tl.where(mask_n[None, :], qk, float("-inf"))
 
         # online softmax
-        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_new = tl.maximum(m_i, tl.max(qk, 1))
         alpha = tl.exp2(m_i - m_new)
-        p = tl.exp2(s - m_new[:, None])
+        p = tl.exp2(qk - m_new[:, None])
         l_i = l_i * alpha + tl.sum(p, 1)
-        # (4) value accumulation re-uses the same v registers -- no second read
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        # (4) value accumulation re-uses the same v tile
+        acc = acc * alpha[:, None]
+        acc = tl.dot(p.to(dtype), v, acc)
         m_i = m_new
 
     a_off = b * s_ab + qh[:, None] * s_ah + pid_s * s_as + offs_d[None, :]
@@ -146,65 +164,70 @@ def _combine_splits_kernel(
 def rope_pairs(D, n_pairs, layout):
     """(first, partner) index tensors of the rotated pairs, matching HF rotate_half convention."""
     i = torch.arange(n_pairs)
-    off = D // 2 if layout == LAYOUT_HALF_SPLIT else n_pairs
-    return i, i + off
+    return i, i + _rot_b(D, n_pairs, layout)
 
 
-def prepare_query(q, w, n_pairs, layout=LAYOUT_HALF_SPLIT):
-    """Once per decode step. q: [B, Hq, D], already RoPE'd at the query position (as usual).
-    Returns (q⊙w, q̂⊙w) where q̂ = rot_halfᵀ(q) on the rotated pairs and 0 elsewhere."""
-    D = q.shape[-1]
-    a, bb = rope_pairs(D, n_pairs, layout)
-    a, bb = a.to(q.device), bb.to(q.device)
-    qf, wf = q.float(), w.float()
-    qhat = torch.zeros_like(qf)
-    # rot_half(x)[a] = -x[b], rot_half(x)[b] = x[a]  =>  adjoint: q̂[a] = q[b], q̂[b] = -q[a]
-    qhat[..., a] = qf[..., bb]
-    qhat[..., bb] = -qf[..., a]
-    return (qf * wf).to(q.dtype).contiguous(), (qhat * wf).to(q.dtype).contiguous()
+def _rot_b(D, n_pairs, layout):
+    return D // 2 if layout == LAYOUT_HALF_SPLIT else n_pairs
 
 
-def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, *, pos_offset=None,
-                     sm_scale=None, layout=LAYOUT_HALF_SPLIT, block_n=16, tokens_per_split=512,
-                     num_warps=8, num_stages=2):
+@functools.lru_cache(maxsize=None)
+def _num_sms(device_index):
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, *, max_seq_len=None,
+                     pos_offset=None, sm_scale=None, layout=LAYOUT_HALF_SPLIT, block_n=16,
+                     tokens_per_split=None, num_warps=8, num_stages=2):
     """
     q:           [B, Hq, D]   decode query (already RoPE'd at its own position, q-norm applied)
     w:           [D]          the k-norm weight (effective multiplier, e.g. 1+weight if that convention)
     v_cache:     [num_pages, PAGE, Hkv, D]   ONLY v is stored
     block_table: [B, max_pages] int32;  seq_lens: [B] int32;  inv_freq: [n_pairs] fp32
+    max_seq_len: python int >= max(seq_lens). Pass it to avoid a GPU->CPU sync.
     returns      [B, Hq, D]
     """
     B, Hq, D = q.shape
     _, PAGE, Hkv, Dc = v_cache.shape
     assert Dc == D and Hq % Hkv == 0
     n_pairs = inv_freq.numel()
-    assert D % n_pairs == 0 and (D // n_pairs) & (D // n_pairs - 1) == 0
-    assert PAGE % block_n == 0 and tokens_per_split % block_n == 0
+    rot_b = _rot_b(D, n_pairs, layout)
+    assert rot_b + n_pairs <= D and rot_b >= n_pairs
+    assert PAGE % block_n == 0
     G = Hq // Hkv
     G_PAD = max(16, triton.next_power_of_2(G))          # tl.dot needs M >= 16
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(D)
     if pos_offset is None:
         pos_offset = torch.zeros(B, dtype=torch.int32, device=q.device)
+    if max_seq_len is None:
+        max_seq_len = int(seq_lens.max().item())        # GPU->CPU sync; pass max_seq_len to avoid
+    max_seq_len = max(1, max_seq_len)
 
-    qw, qhw = prepare_query(q, w, n_pairs, layout)
-    max_len = int(seq_lens.max().item())
-    nsplit = max(1, triton.cdiv(max_len, tokens_per_split))
+    if tokens_per_split is None:
+        # enough programs to fill the GPU ~2x, but >=256 tokens per split so the partial results
+        # (fp32 [G, D] per split) stay small next to the cache bytes read.
+        sms = _num_sms(q.device.index or 0) if q.is_cuda else 128
+        want_splits = triton.cdiv(2 * sms, B * Hkv)
+        tokens_per_split = max(256, triton.cdiv(max_seq_len, want_splits))
+    tokens_per_split = triton.cdiv(tokens_per_split, block_n) * block_n
+    nsplit = triton.cdiv(max_seq_len, tokens_per_split)
+
     part_acc = torch.empty(B, Hq, nsplit, D, dtype=torch.float32, device=q.device)
     part_m = torch.empty(B, Hq, nsplit, dtype=torch.float32, device=q.device)
     part_l = torch.empty(B, Hq, nsplit, dtype=torch.float32, device=q.device)
 
     _kv_shared_decode_split_kernel[(B * Hkv, nsplit)](
-        qw, qhw, v_cache, block_table, seq_lens, pos_offset, inv_freq.float().contiguous(),
+        q, w, v_cache, block_table, seq_lens, pos_offset, inv_freq,
         part_acc, part_m, part_l,
-        sm_scale * 1.4426950408889634,
-        qw.stride(0), qw.stride(1),
+        sm_scale * 1.4426950408889634, tokens_per_split,
+        q.stride(0), q.stride(1),
         v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
         block_table.stride(0),
         part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
         part_m.stride(0), part_m.stride(1),
-        H_KV=Hkv, G=G, G_PAD=G_PAD, D=D, N_PAIRS=n_pairs, LAYOUT=layout,
-        PAGE=PAGE, BLOCK_N=block_n, TOKENS_PER_SPLIT=tokens_per_split,
+        H_KV=Hkv, G=G, G_PAD=G_PAD, D=D, N_PAIRS=n_pairs, ROT_B=rot_b,
+        PAGE=PAGE, BLOCK_N=block_n,
         num_warps=num_warps, num_stages=num_stages,
     )
     out = torch.empty_like(q)

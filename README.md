@@ -14,58 +14,61 @@ registers for the `P·V` accumulation. Each cached token is read from HBM exactl
 - `kv_shared_decode.py`: the split-K (flash-decoding) Triton kernel, the split-combine kernel and the Python wrapper.
 - `test_kv_shared_decode.py`: correctness test against a PyTorch reference that builds K explicitly.
 - `bench_kv_shared_decode.py`: GPU benchmark.
+- `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size).
 
 ```bash
 TRITON_INTERPRET=1 python test_kv_shared_decode.py   # CPU, no GPU needed
 python test_kv_shared_decode.py                      # GPU (also tests bf16)
 python bench_kv_shared_decode.py                     # GPU timing
+python tune_kv_shared_decode.py                      # GPU tuning sweep
 ```
 
 ## How it works
 
 ### The obstacle
-RoPE pairs dimension `a` with a partner `b`. Gemma 4's proportional p-RoPE uses `b = a + 256`
-for `a < 64`. To rotate `w ⊙ v` in registers, each partner value has to move across the register
-tile, which costs shuffles or a trip through shared memory. You also can't fold the rotation into
-`q` once, because the angle depends on each token's `pos_j`.
+RoPE pairs dimension `a` with a partner `b` (Gemma 4's proportional p-RoPE: `b = a + 256`, `a < 64`).
+Rotating `w ⊙ v` in registers needs each partner value, which normally means shuffles or a trip through
+shared memory. And you can't fold the rotation into `q` once, because the angle depends on each token's `pos_j`.
 
-### The trick: move the permutation onto the query
-Write RoPE as `RoPE(x) = x ⊙ C_j + rot_half(x) ⊙ S_j`. Here `C = cos`, `S = sin` on the rotated
-dims and `C = 1`, `S = 0` on the other 384. `rot_half` is a fixed **signed permutation** `P`, so
-
-```
-q · (P x ⊙ S_j) = (Pᵀ q) · (x ⊙ S_j)
-```
-
-The permutation moves off the per-token key and onto the query, which is the same for every token.
-With `x = w ⊙ v_j`:
+### The trick: the rotary dims are two contiguous 64-wide blocks
+Block A is dims `[0, 64)` and block B is dims `[256, 320)`. Load each block as its own `[BLOCK_N, 64]` tile,
+and pair *i* sits at the **same register position** in both tiles, so the rotation is purely element-wise.
+The logit splits into:
 
 ```
-q · k_j = (q ⊙ w) · (C_j ⊙ v_j)  +  (q̂ ⊙ w) · (S_j ⊙ v_j),     q̂ = Pᵀ q
+q·k_j = (q ⊙ w ⊙ 1_U) · v_j          one K=512 dot on the raw v tile (q's rotated dims zeroed; w_U folded in)
+      + q_A · k_A  +  q_B · k_B       two K=64 dots on the rebuilt rotary key blocks
+k_A = (w_A⊙v_A)·cos − (w_B⊙v_B)·sin,   k_B = (w_B⊙v_B)·cos + (w_A⊙v_A)·sin
 ```
-
-`q⊙w` and `q̂⊙w` are computed **once per decode step** (`prepare_query`, a few KB). This step also
-folds `w_U` into `q_U`, the same move the 640-value paper made, and extends it to the rotated dims.
 
 ### The inner loop (per tile of `BLOCK_N` cached tokens)
-1. **Single HBM load.** Load the `[BLOCK_N, 512]` tile of `v` once, through the block table for the paged cache.
-2. **Rebuild the key in registers.** Compute `angle = pos_j · inv_freq`: only **64 cos + 64 sin per token**.
-   View the tile as `[BLOCK_N, 8 chunks, 64]`. Only chunks 0 and 4 are rotary, so cos/sin are just
-   *broadcast* over the chunk axis, with no gathers or shuffles. This produces `C⊙v` and `S⊙v`.
-3. **Fused logits.** Two tensor-core dots: `(q⊙w)·(C⊙v)ᵀ + (q̂⊙w)·(S⊙v)ᵀ`. The result is exactly `q·k_j`.
-4. **Reuse `v` for the output.** Online softmax, then `acc += P · v` on the *same* registers. There is no second read.
+1. **Single HBM load.** Load the `[BLOCK_N, 512]` tile of `v` through the block table (paged cache). The two
+   64-wide rotary blocks are read again from the same, just-fetched cache lines, so they're L2 hits with no extra HBM bytes.
+2. **Rebuild the key in registers.** cos/sin come from the angle-addition formula,
+   `angle(n0+t) = angle(n0) + angle(t)`, with an `angle(t)` table built once before the loop. That's
+   **64 sin + 64 cos per tile** (not per token) plus 4 FMAs per element, on `[BLOCK_N, 64]` tiles only.
+3. **Fused logits.** Three accumulating tensor-core dots, unrotated (K=512) + A (K=64) + B (K=64), which equal `q·k_j` exactly.
+4. **Reuse `v` for the output.** Online softmax, then `acc += P · v` on the *same* tile. There is no second read.
+
+All query prep (fold `w`, zero the rotary dims, load `q_A`/`q_B`) happens inside the kernel, once per program.
+The wrapper launches nothing else.
 
 ### Other design choices
 - **GQA grouping.** One program handles every query head that shares a KV head, so a `v` tile is read once for the whole group. The group is padded to 16 rows because `tl.dot` needs M ≥ 16.
-- **Split-K (flash-decoding).** The sequence is split across programs so that batch-1 decode still fills the GPU. A small second kernel combines the partial `(acc, m, l)` results and handles empty splits.
+- **Split-K (flash-decoding).** The split size is chosen automatically to fill the GPU about 2×, but with ≥256 tokens per split so the fp32 partials stay small. A small second kernel combines the partial `(acc, m, l)` results and handles empty splits.
+- **No host sync.** Pass `max_seq_len` (a Python int) so the wrapper doesn't need `seq_lens.max().item()`.
 - **Paged cache.** Tiles never cross a page, so each tile needs only one scalar block-table lookup.
-- **Two p-RoPE layouts.** `LAYOUT_HALF_SPLIT` is HF "proportional" RoPE, Gemma 4 global, pairs `(i, i+256)`. `LAYOUT_LEADING` uses pairs `(i, i+64)` inside the first 128 dims.
+- **Two p-RoPE layouts.** `LAYOUT_HALF_SPLIT` is HF "proportional" RoPE, Gemma 4 global, pairs `(i, i+256)`. `LAYOUT_LEADING` uses pairs `(i, i+64)`.
+
+### History: v1 → v2
+v1 rebuilt cos/sin-weighted copies of the whole 512-wide tile through `[BLOCK_N, 8, 64]` reshapes and ran
+two K=512 dots (one of them 75% zeros). It was correct, but on an RTX 4090 it reached only about 40–235 GB/s of
+about 1,008 GB/s: it was limited by instruction count, not memory. Compiled for sm_89, v2 has about 2.7× fewer
+SASS instructions (2,352 vs 6,272) and uses 45 KB of shared memory instead of 80 KB (BLOCK_N=16, 8 warps, no spills).
 
 ### Cost
 Per token, the kernel saves 512 × 2 B = 1 KB of HBM reads compared with K+V (256 B compared with the
-640-value layout). In exchange it runs 128 trig ops, about 1.5 K multiplies and a second
-`[G,512]×[512,N]` dot. In decode the tensor cores are mostly idle and the kernel is limited by
-bandwidth, so this extra work should cost little.
+640-value layout). In exchange it adds 2 × 64-wide L2 re-reads, a few FMAs per rotary element, and two small K=64 dots.
 
 ## Integration notes
 - **Cache write:** store `v = RMSNorm(W_k x)` only. Never compute or store `k`.
@@ -74,6 +77,7 @@ bandwidth, so this extra work should cost little.
 - `sm_scale` defaults to `1/√D`. Pass the model's own value. Gemma 3/4-style q/k-norm models usually use `1.0`; check the config.
 
 ## Status
-- Correctness is verified in the Triton CPU interpreter (fp16): GQA, ragged batches, a 1-token sequence, empty splits, a shuffled paged block table, both layouts, and a 1000-token case with 8 splits. Max error is about 1.9e-3 against the explicit-K reference. A negative control (positions off by one) fails with an error of 0.62.
-- **Not yet run on a GPU:** bf16 (the CPU interpreter has a bf16 `tl.dot` bug), performance, and tuning of `block_n`, `num_warps`, `num_stages` and `tokens_per_split`.
-- Possible next step: shrink the `sin` dot from K=512 to K=128, since `S⊙v` is zero outside the rotary chunks.
+- **Correctness:** passes on an RTX 4090 in fp16 and bf16 (v1). v2 passes in the Triton CPU interpreter (fp16): GQA,
+  ragged batches, a 1-token sequence, empty splits, a shuffled paged block table, both layouts, automatic split sizing.
+  A negative control (positions off by one) fails as it should.
+- **Performance:** v1 measured at 40–235 GB/s on an RTX 4090 (too slow). v2 still needs to be measured on a GPU.
