@@ -39,7 +39,7 @@ INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
 
 def run(B, Hq, Hkv, seq_lens, layout, dtype, PAGE=32, tokens_per_split=64, seed=0, ref_pos_shift=0,
-        max_seq_len=None):
+        max_seq_len=None, pos_base=0):
     torch.manual_seed(seed)
     D, n_pairs, base = 512, 64, 1_000_000.0
     if layout == LAYOUT_HALF_SPLIT:   # HF "proportional": exponent over full head_dim
@@ -55,7 +55,7 @@ def run(B, Hq, Hkv, seq_lens, layout, dtype, PAGE=32, tokens_per_split=64, seed=
     v_cache = rms(torch.randn(n_pages, PAGE, Hkv, D)).to(dtype)                     # v = RMSNorm(.)
     w = (1.0 + 0.5 * torch.randn(D)).to(dtype)
     q = (rms(torch.randn(B, Hq, D)) * 3).to(dtype)
-    pos_offset = torch.randint(0, 5000, (B,), dtype=torch.int32)
+    pos_offset = torch.randint(0, 5000, (B,), dtype=torch.int32) + pos_base
     sm_scale = 1.0 / math.sqrt(D)
 
     out = kv_shared_decode(q.to(dev), w.to(dev), v_cache.to(dev), block_table.to(dev),
@@ -81,6 +81,8 @@ if __name__ == "__main__":
         # automatic split sizing + caller-provided max_seq_len (no GPU->CPU sync)
         run(2, 32, 4, [3000, 700], LAYOUT_HALF_SPLIT, torch.float16, PAGE=64, tokens_per_split=None,
             max_seq_len=3000),
+        # positions ~200K: angles > 1e5 rad (range-reduction path)
+        run(1, 8, 1, [300], LAYOUT_HALF_SPLIT, torch.float16, pos_base=200_000),
     ]
     if INTERPRET:
         # Triton's CPU interpreter computes bf16 tl.dot incorrectly (even a bare 16x16 dot),

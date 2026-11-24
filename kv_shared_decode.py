@@ -105,6 +105,11 @@ def _kv_shared_decode_split_kernel(
 
         # (2) rebuild the 128 rotary key dims in registers.  cos/sin via angle addition.
         base = (n0 + pos_off).to(tl.float32) * inv_freq                                     # [64]
+        # reduce to [-pi, pi] (Cody-Waite, 2pi = C1 + C2 with C1 exact in few bits) so sin/cos never
+        # take libdevice's slow Payne-Hanek path for |angle| > ~1e5 (positions > ~100K).
+        kq = tl.floor(base * 0.15915494309189535 + 0.5)                                    # round(base / 2pi)
+        base = tl.fma(kq, -6.28125, base)
+        base = tl.fma(kq, -0.0019353071795864769, base)
         cb = tl.cos(base)[None, :]
         sb = tl.sin(base)[None, :]
         c = cb * cos_t - sb * sin_t
@@ -178,7 +183,7 @@ def _num_sms(device_index):
 
 def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, *, max_seq_len=None,
                      pos_offset=None, sm_scale=None, layout=LAYOUT_HALF_SPLIT, block_n=16,
-                     tokens_per_split=None, num_warps=8, num_stages=2):
+                     tokens_per_split=None, num_warps=8, num_stages=3):
     """
     q:           [B, Hq, D]   decode query (already RoPE'd at its own position, q-norm applied)
     w:           [D]          the k-norm weight (effective multiplier, e.g. 1+weight if that convention)

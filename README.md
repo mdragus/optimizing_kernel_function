@@ -47,6 +47,8 @@ k_A = (w_A⊙v_A)·cos − (w_B⊙v_B)·sin,   k_B = (w_B⊙v_B)·cos + (w_A⊙v
 2. **Rebuild the key in registers.** cos/sin come from the angle-addition formula,
    `angle(n0+t) = angle(n0) + angle(t)`, with an `angle(t)` table built once before the loop. That's
    **64 sin + 64 cos per tile** (not per token) plus 4 FMAs per element, on `[BLOCK_N, 64]` tiles only.
+   The tile's base angle is first reduced to [−π, π] (Cody–Waite, two-constant 2π), so sin/cos never take
+   libdevice's slow path for angles > ~1e5 rad (positions > ~100K with the fastest RoPE frequency).
 3. **Fused logits.** Three accumulating tensor-core dots, unrotated (K=512) + A (K=64) + B (K=64), which equal `q·k_j` exactly.
 4. **Reuse `v` for the output.** Online softmax, then `acc += P · v` on the *same* tile. There is no second read.
 
@@ -77,7 +79,11 @@ Per token, the kernel saves 512 × 2 B = 1 KB of HBM reads compared with K+V (25
 - `sm_scale` defaults to `1/√D`. Pass the model's own value. Gemma 3/4-style q/k-norm models usually use `1.0`; check the config.
 
 ## Status
-- **Correctness:** passes on an RTX 4090 in fp16 and bf16 (v1). v2 passes in the Triton CPU interpreter (fp16): GQA,
-  ragged batches, a 1-token sequence, empty splits, a shuffled paged block table, both layouts, automatic split sizing.
+- **Correctness:** v1 passes on an RTX 4090 in fp16 and bf16. v2 passes in the Triton CPU interpreter (fp16):
+  GQA, ragged batches, a 1-token sequence, empty splits, a shuffled paged block table, both layouts, automatic
+  split sizing, and positions around 200K. At 200K the kernel is *closer* to an fp64-angle reference (2.5e-3) than an
+  HF-style fp32-angle reference is (3.5e-3); the larger test error there is fp32 angle quantization in the reference.
   A negative control (positions off by one) fails as it should.
-- **Performance:** v1 measured at 40–235 GB/s on an RTX 4090 (too slow). v2 still needs to be measured on a GPU.
+- **Performance, RTX 4090 (≈1,008 GB/s peak):** v1 reached 40–235 GB/s. v2 reaches 500–740 GB/s with the old defaults
+  and **858 GB/s (85% of peak)** at B=4, L=32K with tuned settings (block_n=16, 8 warps, 3 stages, automatic split),
+  which are now the defaults. Still to measure: the 640-value baseline and H100.
