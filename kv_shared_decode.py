@@ -36,7 +36,7 @@ LAYOUT_LEADING = 1      # pairs (i, i + R/2) inside the first R dims (GPT-NeoX p
 def _kv_shared_decode_split_kernel(
     Q,                            # [B, Hq, D]  decode query, already RoPE'd at the query position
     W,                            # [D]         k-norm weight (effective multiplier)
-    Cache,                        # [P, PAGE, Hkv, D]  holds only v
+    Cache,                        # [P, PAGE, Hkv, D] (v only) or [P, PAGE, Hkv, 2*N_PAIRS + D] (k_A|k_B|v)
     BlockTable,                   # [B, max_pages] int32
     SeqLens,                      # [B] int32
     PosOffset,                    # [B] int32: RoPE position of cache slot 0
@@ -52,6 +52,7 @@ def _kv_shared_decode_split_kernel(
     H_KV: tl.constexpr, G: tl.constexpr, G_PAD: tl.constexpr,
     D: tl.constexpr, N_PAIRS: tl.constexpr, ROT_B: tl.constexpr,
     PAGE: tl.constexpr, BLOCK_N: tl.constexpr,
+    KR_STORED: tl.constexpr,      # False: 512-value cache, rebuild k_R.  True: 640-value cache, load k_R.
 ):
     pid_bh = tl.program_id(0)
     pid_s = tl.program_id(1)
@@ -97,27 +98,34 @@ def _kv_shared_decode_split_kernel(
         page = tl.load(BlockTable + b * s_bt + n0 // PAGE).to(tl.int64)
         row = Cache + page * s_cp + (tok % PAGE)[:, None] * s_cs + kvh * s_ch
 
-        # (1) the only HBM traffic for this tile: 512 values per token.  The two 64-wide rotary blocks
-        #     are re-read from the same, just-fetched cache lines (L2 hits, no extra HBM bytes).
-        v = tl.load(row + offs_d[None, :], mask=mask_n[:, None], other=0.0)                 # [BN, 512]
-        v_a = tl.load(row + offs_r[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
-        v_b = tl.load(row + ROT_B + offs_r[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+        if KR_STORED:
+            # 640-value baseline (arXiv:2611.23035 layout): k_R was rotated at write time and stored
+            # in front of v.  128 extra HBM values per token, no math.
+            v = tl.load(row + 2 * N_PAIRS + offs_d[None, :], mask=mask_n[:, None], other=0.0)
+            k_a = tl.load(row + offs_r[None, :], mask=mask_n[:, None], other=0.0)
+            k_b = tl.load(row + N_PAIRS + offs_r[None, :], mask=mask_n[:, None], other=0.0)
+        else:
+            # (1) the only HBM traffic for this tile: 512 values per token.  The two 64-wide rotary
+            #     blocks are re-read from the same, just-fetched cache lines (L2 hits, no extra HBM bytes).
+            v = tl.load(row + offs_d[None, :], mask=mask_n[:, None], other=0.0)             # [BN, 512]
+            v_a = tl.load(row + offs_r[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
+            v_b = tl.load(row + ROT_B + offs_r[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
 
-        # (2) rebuild the 128 rotary key dims in registers.  cos/sin via angle addition.
-        base = (n0 + pos_off).to(tl.float32) * inv_freq                                     # [64]
-        # reduce to [-pi, pi] (Cody-Waite, 2pi = C1 + C2 with C1 exact in few bits) so sin/cos never
-        # take libdevice's slow Payne-Hanek path for |angle| > ~1e5 (positions > ~100K).
-        kq = tl.floor(base * 0.15915494309189535 + 0.5)                                    # round(base / 2pi)
-        base = tl.fma(kq, -6.28125, base)
-        base = tl.fma(kq, -0.0019353071795864769, base)
-        cb = tl.cos(base)[None, :]
-        sb = tl.sin(base)[None, :]
-        c = cb * cos_t - sb * sin_t
-        s = sb * cos_t + cb * sin_t
-        x_a = v_a * w_a[None, :]
-        x_b = v_b * w_b[None, :]
-        k_a = (x_a * c - x_b * s).to(dtype)
-        k_b = (x_b * c + x_a * s).to(dtype)
+            # (2) rebuild the 128 rotary key dims in registers.  cos/sin via angle addition.
+            base = (n0 + pos_off).to(tl.float32) * inv_freq                                 # [64]
+            # reduce to [-pi, pi] (Cody-Waite, 2pi = C1 + C2 with C1 exact in few bits) so sin/cos
+            # never take libdevice's slow Payne-Hanek path for |angle| > ~1e5 (positions > ~100K).
+            kq = tl.floor(base * 0.15915494309189535 + 0.5)                                # round(base/2pi)
+            base = tl.fma(kq, -6.28125, base)
+            base = tl.fma(kq, -0.0019353071795864769, base)
+            cb = tl.cos(base)[None, :]
+            sb = tl.sin(base)[None, :]
+            c = cb * cos_t - sb * sin_t
+            s = sb * cos_t + cb * sin_t
+            x_a = v_a * w_a[None, :]
+            x_b = v_b * w_b[None, :]
+            k_a = (x_a * c - x_b * s).to(dtype)
+            k_b = (x_b * c + x_a * s).to(dtype)
 
         # (3) fused logits: unrotated part on the raw tile + rotated part on the rebuilt key blocks
         qk = tl.dot(q_u, tl.trans(v))
@@ -181,21 +189,61 @@ def _num_sms(device_index):
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, *, max_seq_len=None,
-                     pos_offset=None, sm_scale=None, layout=LAYOUT_HALF_SPLIT, block_n=16,
-                     tokens_per_split=None, num_warps=8, num_stages=3):
+def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, **kw):
     """
+    512-value path: the cache holds ONLY v.
     q:           [B, Hq, D]   decode query (already RoPE'd at its own position, q-norm applied)
     w:           [D]          the k-norm weight (effective multiplier, e.g. 1+weight if that convention)
-    v_cache:     [num_pages, PAGE, Hkv, D]   ONLY v is stored
+    v_cache:     [num_pages, PAGE, Hkv, D]
     block_table: [B, max_pages] int32;  seq_lens: [B] int32;  inv_freq: [n_pairs] fp32
-    max_seq_len: python int >= max(seq_lens). Pass it to avoid a GPU->CPU sync.
+    keyword args: max_seq_len (python int, avoids a GPU->CPU sync), pos_offset, sm_scale, layout,
+                  block_n, tokens_per_split, num_warps, num_stages
     returns      [B, Hq, D]
     """
-    B, Hq, D = q.shape
-    _, PAGE, Hkv, Dc = v_cache.shape
-    assert Dc == D and Hq % Hkv == 0
+    return _decode(q, w, v_cache, block_table, seq_lens, inv_freq, kr_stored=False, **kw)
+
+
+def kv_kr640_decode(q, w, kv_cache, block_table, seq_lens, inv_freq, **kw):
+    """
+    640-value baseline (the arXiv:2611.23035 layout), same kernel design, for a like-for-like comparison.
+    kv_cache: [num_pages, PAGE, Hkv, 2*n_pairs + D] = [k_A (64) | k_B (64) | v (512)] per token, where
+    k_A/k_B are the rotated key dims stored at write time (see build_kr640_cache). Other args as above.
+    """
+    return _decode(q, w, kv_cache, block_table, seq_lens, inv_freq, kr_stored=True, **kw)
+
+
+def build_kr640_cache(v_cache, w, block_table, seq_lens, inv_freq, pos_offset=None,
+                      layout=LAYOUT_HALF_SPLIT):
+    """Convert a 512-value v cache into the 640-value [k_A | k_B | v] cache (what a model would write)."""
+    P, PAGE, Hkv, D = v_cache.shape
     n_pairs = inv_freq.numel()
+    rot_b = _rot_b(D, n_pairs, layout)
+    B, max_pages = block_table.shape
+    if pos_offset is None:
+        pos_offset = torch.zeros(B, dtype=torch.int32, device=v_cache.device)
+    # position of every physical slot (slots no sequence uses get position 0)
+    pos = torch.zeros(P, PAGE, dtype=torch.float32, device=v_cache.device)
+    slot = torch.arange(max_pages * PAGE, device=v_cache.device)
+    for bi in range(B):
+        L = int(seq_lens[bi])
+        tok = slot[:L]
+        pos[block_table[bi, tok // PAGE].long(), tok % PAGE] = (tok + int(pos_offset[bi])).float()
+    ang = pos[:, :, None, None] * inv_freq.float().to(v_cache.device)          # [P, PAGE, 1, n_pairs]
+    c, s = torch.cos(ang), torch.sin(ang)
+    x_a = v_cache[..., :n_pairs].float() * w[:n_pairs].float()
+    x_b = v_cache[..., rot_b:rot_b + n_pairs].float() * w[rot_b:rot_b + n_pairs].float()
+    k_a = x_a * c - x_b * s
+    k_b = x_b * c + x_a * s
+    return torch.cat([k_a.to(v_cache.dtype), k_b.to(v_cache.dtype), v_cache], dim=-1).contiguous()
+
+
+def _decode(q, w, cache, block_table, seq_lens, inv_freq, *, kr_stored, max_seq_len=None,
+            pos_offset=None, sm_scale=None, layout=LAYOUT_HALF_SPLIT, block_n=16,
+            tokens_per_split=None, num_warps=8, num_stages=3):
+    B, Hq, D = q.shape
+    _, PAGE, Hkv, Dc = cache.shape
+    n_pairs = inv_freq.numel()
+    assert Dc == (D + 2 * n_pairs if kr_stored else D) and Hq % Hkv == 0
     rot_b = _rot_b(D, n_pairs, layout)
     assert rot_b + n_pairs <= D and rot_b >= n_pairs
     assert PAGE % block_n == 0
@@ -223,16 +271,16 @@ def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, *, max_seq_
     part_l = torch.empty(B, Hq, nsplit, dtype=torch.float32, device=q.device)
 
     _kv_shared_decode_split_kernel[(B * Hkv, nsplit)](
-        q, w, v_cache, block_table, seq_lens, pos_offset, inv_freq,
+        q, w, cache, block_table, seq_lens, pos_offset, inv_freq,
         part_acc, part_m, part_l,
         sm_scale * 1.4426950408889634, tokens_per_split,
         q.stride(0), q.stride(1),
-        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+        cache.stride(0), cache.stride(1), cache.stride(2),
         block_table.stride(0),
         part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
         part_m.stride(0), part_m.stride(1),
         H_KV=Hkv, G=G, G_PAD=G_PAD, D=D, N_PAIRS=n_pairs, ROT_B=rot_b,
-        PAGE=PAGE, BLOCK_N=block_n,
+        PAGE=PAGE, BLOCK_N=block_n, KR_STORED=kr_stored,
         num_warps=num_warps, num_stages=num_stages,
     )
     out = torch.empty_like(q)

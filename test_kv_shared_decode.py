@@ -1,7 +1,8 @@
 """Correctness test vs. a plain PyTorch reference that materialises K = RoPE(w⊙v) and V = v.
 Runs on GPU, or on CPU with TRITON_INTERPRET=1."""
 import math, os, sys, torch
-from kv_shared_decode import kv_shared_decode, rope_pairs, LAYOUT_HALF_SPLIT, LAYOUT_LEADING
+from kv_shared_decode import (kv_shared_decode, kv_kr640_decode, build_kr640_cache, rope_pairs,
+                              LAYOUT_HALF_SPLIT, LAYOUT_LEADING)
 
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -39,7 +40,7 @@ INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
 
 def run(B, Hq, Hkv, seq_lens, layout, dtype, PAGE=32, tokens_per_split=64, seed=0, ref_pos_shift=0,
-        max_seq_len=None, pos_base=0):
+        max_seq_len=None, pos_base=0, expect_fail=False):
     torch.manual_seed(seed)
     D, n_pairs, base = 512, 64, 1_000_000.0
     if layout == LAYOUT_HALF_SPLIT:   # HF "proportional": exponent over full head_dim
@@ -58,17 +59,24 @@ def run(B, Hq, Hkv, seq_lens, layout, dtype, PAGE=32, tokens_per_split=64, seed=
     pos_offset = torch.randint(0, 5000, (B,), dtype=torch.int32) + pos_base
     sm_scale = 1.0 / math.sqrt(D)
 
-    out = kv_shared_decode(q.to(dev), w.to(dev), v_cache.to(dev), block_table.to(dev),
-                           seq_lens_t.to(dev), inv_freq.to(dev), pos_offset=pos_offset.to(dev),
-                           sm_scale=sm_scale, layout=layout, block_n=16,
-                           tokens_per_split=tokens_per_split, max_seq_len=max_seq_len).float().cpu()
+    args = (q.to(dev), w.to(dev))
+    common = dict(pos_offset=pos_offset.to(dev), sm_scale=sm_scale, layout=layout, block_n=16,
+                  tokens_per_split=tokens_per_split, max_seq_len=max_seq_len)
+    out512 = kv_shared_decode(*args, v_cache.to(dev), block_table.to(dev), seq_lens_t.to(dev),
+                              inv_freq.to(dev), **common).float().cpu()
+    kv640 = build_kr640_cache(v_cache.to(dev), w.to(dev), block_table.to(dev), seq_lens_t.to(dev),
+                              inv_freq.to(dev), pos_offset.to(dev), layout)
+    out640 = kv_kr640_decode(*args, kv640, block_table.to(dev), seq_lens_t.to(dev),
+                             inv_freq.to(dev), **common).float().cpu()
     ref = reference(q, w, v_cache, block_table, seq_lens_t, inv_freq, pos_offset + ref_pos_shift,
                     sm_scale, layout)
-    err = (out - ref).abs().max().item()
-    ok = err < 2e-2
-    print(f"B={B} Hq={Hq} Hkv={Hkv} lens={seq_lens} layout={layout} {dtype}: max|err|={err:.2e} "
-          f"{'OK' if ok else 'FAIL'}")
-    return ok
+    e512 = (out512 - ref).abs().max().item()
+    e640 = (out640 - ref).abs().max().item()
+    ok512, ok640 = e512 < 2e-2, e640 < 2e-2
+    print(f"B={B} Hq={Hq} Hkv={Hkv} lens={seq_lens} layout={layout} {dtype}: "
+          f"512: max|err|={e512:.2e} {'OK' if ok512 else 'FAIL'} | "
+          f"640: max|err|={e640:.2e} {'OK' if ok640 else 'FAIL'}")
+    return (not ok512 and not ok640) if expect_fail else (ok512 and ok640)
 
 
 if __name__ == "__main__":
@@ -92,6 +100,6 @@ if __name__ == "__main__":
         oks.append(run(3, 4, 4, [1, 130, 96], LAYOUT_HALF_SPLIT, torch.bfloat16))
     # sensitivity check: reference with RoPE positions off by one must NOT match
     print("negative control (reference positions shifted by 1, expected FAIL):")
-    oks.append(not run(1, 8, 1, [37], LAYOUT_HALF_SPLIT, torch.float16, ref_pos_shift=1))
+    oks.append(run(1, 8, 1, [37], LAYOUT_HALF_SPLIT, torch.float16, ref_pos_shift=1, expect_fail=True))
     print("ALL PASSED" if all(oks) else "SOME TESTS FAILED")
     sys.exit(0 if all(oks) else 1)

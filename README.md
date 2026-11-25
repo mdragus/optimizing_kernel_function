@@ -11,10 +11,11 @@ registers for the `P·V` accumulation. Each cached token is read from HBM exactl
 | **this kernel (v only)** | **512** | **50 %** |
 
 ## Files
-- `kv_shared_decode.py`: the split-K (flash-decoding) Triton kernel, the split-combine kernel and the Python wrapper.
+- `kv_shared_decode.py`: the split-K (flash-decoding) Triton kernel, the split-combine kernel and the Python wrappers:
+  `kv_shared_decode` (512 values, v only) and `kv_kr640_decode` (640-value baseline), plus `build_kr640_cache`.
 - `test_kv_shared_decode.py`: correctness test against a PyTorch reference that builds K explicitly.
-- `bench_kv_shared_decode.py`: GPU benchmark.
-- `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size).
+- `bench_kv_shared_decode.py`: GPU benchmark, 512 vs 640 vs SDPA (`--no-sdpa` to skip SDPA).
+- `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size); `python tune_kv_shared_decode.py 640` tunes the baseline.
 
 ```bash
 TRITON_INTERPRET=1 python test_kv_shared_decode.py   # CPU, no GPU needed
@@ -62,6 +63,14 @@ The wrapper launches nothing else.
 - **Paged cache.** Tiles never cross a page, so each tile needs only one scalar block-table lookup.
 - **Two p-RoPE layouts.** `LAYOUT_HALF_SPLIT` is HF "proportional" RoPE, Gemma 4 global, pairs `(i, i+256)`. `LAYOUT_LEADING` uses pairs `(i, i+64)`.
 
+### The 640-value baseline
+To measure 512 against the paper's 640 like-for-like, the same kernel has a compile-time flag `KR_STORED`.
+With it set, the cache row is `[k_A (64) | k_B (64) | v (512)]`, where the rotated key dims were computed when the token
+was written (`build_kr640_cache`). The loop then *loads* `k_A`/`k_B` instead of rebuilding them. Everything else is
+identical: tiles, dots, softmax, splits and launch settings. The two runs differ only in cache layout:
+512 reads 20% fewer bytes but does the rotation math, while 640 does no math but reads 128 more values per token.
+If both were purely bandwidth-bound at equal efficiency, 640 would take 1.25× as long.
+
 ### History: v1 → v2
 v1 rebuilt cos/sin-weighted copies of the whole 512-wide tile through `[BLOCK_N, 8, 64]` reshapes and ran
 two K=512 dots (one of them 75% zeros). It was correct, but on an RTX 4090 it reached only about 40–235 GB/s of
@@ -86,4 +95,4 @@ Per token, the kernel saves 512 × 2 B = 1 KB of HBM reads compared with K+V (25
   A negative control (positions off by one) fails as it should.
 - **Performance, RTX 4090 (≈1,008 GB/s peak):** v1 reached 40–235 GB/s. v2 reaches 500–740 GB/s with the old defaults
   and **858 GB/s (85% of peak)** at B=4, L=32K with tuned settings (block_n=16, 8 warps, 3 stages, automatic split),
-  which are now the defaults. Still to measure: the 640-value baseline and H100.
+  which are now the defaults. Still to measure: the 512-vs-640 comparison on a GPU, and H100.

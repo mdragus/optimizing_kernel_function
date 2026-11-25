@@ -1,12 +1,21 @@
-"""GPU tuning sweep for kv_shared_decode (needs CUDA). Prints time and achieved bandwidth per config."""
+"""GPU tuning sweep (needs CUDA). Prints time and achieved bandwidth per config.
+
+Usage:  python tune_kv_shared_decode.py [512|640] [B Hq Hkv L]
+        512 (default) tunes the v-only kernel, 640 tunes the [k_R | v] baseline.
+"""
 import sys, torch, triton
-from kv_shared_decode import kv_shared_decode
+from kv_shared_decode import kv_shared_decode, kv_kr640_decode
+
+args = sys.argv[1:]
+layout = args.pop(0) if args and args[0] in ("512", "640") else "512"
+fn = kv_shared_decode if layout == "512" else kv_kr640_decode
 
 dev, dt, D, PAGE = "cuda", torch.bfloat16, 512, 64
-B, Hq, Hkv, L = (int(x) for x in (sys.argv[1:5] if len(sys.argv) >= 5 else (4, 32, 4, 32768)))
-print(f"{torch.cuda.get_device_name()}  B={B} Hq={Hq} Hkv={Hkv} L={L}")
+B, Hq, Hkv, L = (int(x) for x in (args[:4] if len(args) >= 4 else (4, 32, 4, 32768)))
+print(f"{torch.cuda.get_device_name()}  layout={layout}  B={B} Hq={Hq} Hkv={Hkv} L={L}")
 inv = (1 / 1e6 ** (torch.arange(64).float() * 2 / D)).to(dev)
-vc = torch.randn(B * L // PAGE, PAGE, Hkv, D, device=dev, dtype=dt)
+width = D if layout == "512" else D + 128
+vc = torch.randn(B * L // PAGE, PAGE, Hkv, width, device=dev, dtype=dt)
 bt = torch.arange(B * L // PAGE, device=dev, dtype=torch.int32).view(B, -1)
 lens = torch.full((B,), L, device=dev, dtype=torch.int32)
 q, w = torch.randn(B, Hq, D, device=dev, dtype=dt), torch.ones(D, device=dev, dtype=dt)
@@ -18,7 +27,7 @@ for bn in (16, 32):
             for tps in (None, 256, 512, 1024):
                 tag = f"block_n={bn:2d} warps={nw} stages={ns} split={str(tps):>4}"
                 try:
-                    ms = triton.testing.do_bench(lambda: kv_shared_decode(
+                    ms = triton.testing.do_bench(lambda: fn(
                         q, w, vc, bt, lens, inv, max_seq_len=L, block_n=bn, num_warps=nw,
                         num_stages=ns, tokens_per_split=tps))
                     results.append((ms, tag))
