@@ -104,7 +104,11 @@ Sliding-window layers and prefill stay stock. It runs:
 2. **End-to-end:** teacher-forced logits vs stock HF (top-1 agreement, KL), plus a free-running greedy decode.
 3. **Lean run:** decodes with *no* global K/V in HF's cache, reporting measured cache bytes (1024 / 640 / 512) and peak GPU memory.
 
-Self-test on CPU with a tiny random Gemma 4, including a KV-shared global layer:
+`google/gemma-4-12B` is a `gemma4_unified` checkpoint (`Gemma4UnifiedForConditionalGeneration`). Its text attention
+is code-identical to `gemma4`'s, and the script patches both families. It loads the class the checkpoint declares.
+
+Self-test on CPU with a tiny random Gemma 4, including a KV-shared global layer (`--tiny-random unified` for the
+unified classes; `--model <dir> --device cpu` loads a saved small checkpoint through the real loading path):
 `TRITON_INTERPRET=1 python gemma4_e2e_check.py --tiny-random` passes, with 0.4% max layer error, 100% top-1 agreement,
 identical tokens, and 0 bytes of global K/V in HF's cache. With RoPE frequencies deliberately off by 1% it fails
 (110% layer error, 42% top-1).

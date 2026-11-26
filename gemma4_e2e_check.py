@@ -24,9 +24,17 @@ import argparse
 import math
 import time
 
+import sys
+
 import torch
 import torch.nn.functional as F
 from transformers.models.gemma4 import modeling_gemma4 as G
+
+try:  # checkpoints such as google/gemma-4-12B use the "gemma4_unified" classes; the attention math is identical
+    from transformers.models.gemma4_unified import modeling_gemma4_unified as GU
+except ImportError:
+    GU = None
+ATTN_CLASSES = tuple(c for c in (G.Gemma4TextAttention, getattr(GU, "Gemma4UnifiedTextAttention", None)) if c)
 
 from kv_shared_decode import kv_shared_decode
 
@@ -72,7 +80,11 @@ class State:
         cls.vcaches, cls.shared, cls.layer_err, cls.kernel_calls = {}, {}, [], 0
 
 
-ORIG_FORWARD = G.Gemma4TextAttention.forward
+ORIG_FORWARD = {cls: cls.forward for cls in ATTN_CLASSES}
+
+
+def _rope_fn(attn):
+    return sys.modules[type(attn).__module__].apply_rotary_pos_emb
 
 
 def _vcache_for(attn, n_kv, dtype, device):
@@ -98,7 +110,7 @@ def _torch_attention_from_v(attn, q, vc, cos_all, sin_all):
     L, Tq = vc.len, q.shape[1]
     v = vc.tokens()[None]                                                     # [1, L, Hkv, D]
     k = (v.float() * vc.w.float()).to(q.dtype)
-    k = G.apply_rotary_pos_emb(k, cos_all[:, :L], sin_all[:, :L], unsqueeze_dim=2)
+    k = _rope_fn(attn)(k, cos_all[:, :L], sin_all[:, :L], unsqueeze_dim=2)
     q_pos = torch.arange(L - Tq, L, device=q.device)[:, None]
     allowed = torch.arange(L, device=q.device)[None, :] <= q_pos               # [Tq, L]
     o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
@@ -108,15 +120,16 @@ def _torch_attention_from_v(attn, q, vc, cos_all, sin_all):
 
 def patched_forward(self, hidden_states, position_embeddings=None, attention_mask=None,
                     shared_kv_states=None, cache=None, **kwargs):
+    orig = ORIG_FORWARD[type(self)]
     if State.mode == "hf" or not self.use_alternative_attention:
-        return ORIG_FORWARD(self, hidden_states, position_embeddings=position_embeddings,
+        return orig(self, hidden_states, position_embeddings=position_embeddings,
                             attention_mask=attention_mask, shared_kv_states=shared_kv_states,
                             cache=cache, **kwargs)
     B, T, _ = hidden_states.shape
     assert B == 1, "this check runs batch size 1"
     cos, sin = position_embeddings
     q = self.q_proj(hidden_states).view(B, T, -1, self.head_dim)
-    q = G.apply_rotary_pos_emb(self.q_norm(q), cos, sin, unsqueeze_dim=2)     # [1, T, Hq, D]
+    q = _rope_fn(self)(self.q_norm(q), cos, sin, unsqueeze_dim=2)     # [1, T, Hq, D]
 
     if self.is_kv_shared_layer:
         vc = State.shared[self.layer_type]
@@ -129,7 +142,7 @@ def patched_forward(self, hidden_states, position_embeddings=None, attention_mas
             State.shared[self.layer_type] = vc
 
     if State.mode == "verify":
-        hf_out, hf_w = ORIG_FORWARD(self, hidden_states, position_embeddings=position_embeddings,
+        hf_out, hf_w = orig(self, hidden_states, position_embeddings=position_embeddings,
                                     attention_mask=attention_mask, shared_kv_states=shared_kv_states,
                                     cache=cache, **kwargs)
         if T != 1:
@@ -149,13 +162,16 @@ def patched_forward(self, hidden_states, position_embeddings=None, attention_mas
     return self.o_proj(out), None
 
 
-G.Gemma4TextAttention.forward = patched_forward
+for _cls in ATTN_CLASSES:
+    _cls.forward = patched_forward
 
 
 # ------------------------------------------------------------------------------------------------ model
 def load(args):
     if args.tiny_random:
-        cfg = G.Gemma4TextConfig(
+        conf_cls = GU.Gemma4UnifiedTextConfig if args.tiny_random == "unified" else G.Gemma4TextConfig
+        lm_cls = GU.Gemma4UnifiedForCausalLM if args.tiny_random == "unified" else G.Gemma4ForCausalLM
+        cfg = conf_cls(
             vocab_size=512, hidden_size=128, intermediate_size=256, num_hidden_layers=8,
             num_attention_heads=4, num_key_value_heads=2, head_dim=32, sliding_window=16,
             layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention",
@@ -164,20 +180,31 @@ def load(args):
             num_kv_shared_layers=2, hidden_size_per_layer_input=16, vocab_size_per_layer_input=512,
             final_logit_softcapping=30.0)
         torch.manual_seed(0)
-        model = G.Gemma4ForCausalLM(cfg).to(dtype=args.dtype, device=args.device).eval()
+        model = lm_cls(cfg).to(dtype=args.dtype, device=args.device).eval()
         return model, None
     import importlib.util
     from transformers import AutoConfig, AutoTokenizer
     # pick the class from the checkpoint's config instead of guessing: multimodal checkpoints have a text_config
+    import transformers
     cfg = AutoConfig.from_pretrained(args.model)
-    cls = G.Gemma4ForConditionalGeneration if hasattr(cfg, "text_config") else G.Gemma4ForCausalLM
+    # use exactly the class the checkpoint declares (e.g. Gemma4UnifiedForConditionalGeneration)
+    arch = (getattr(cfg, "architectures", None) or [None])[0]
+    cls = getattr(transformers, arch, None) if arch else None
+    if cls is None:
+        cls = G.Gemma4ForConditionalGeneration if hasattr(cfg, "text_config") else G.Gemma4ForCausalLM
+    print(f"checkpoint model_type: {cfg.model_type}, loading with {cls.__name__}")
     if importlib.util.find_spec("accelerate") is not None:
         model = cls.from_pretrained(args.model, dtype=args.dtype, device_map=args.device)
     else:
-        print("note: `accelerate` not installed; loading into CPU RAM first, then moving to the GPU "
+        print("note: `accelerate` not installed; loading into CPU RAM first, then moving to the device "
               "(pip install accelerate to load straight to the GPU)")
         model = cls.from_pretrained(args.model, dtype=args.dtype).to(args.device)
-    return model.eval(), AutoTokenizer.from_pretrained(args.model)
+    try:
+        tok = AutoTokenizer.from_pretrained(args.model)
+    except (OSError, ValueError) as e:
+        print(f"note: no tokenizer ({type(e).__name__}); using random token ids")
+        tok = None
+    return model.eval(), tok
 
 
 def text_config(model):
@@ -265,14 +292,19 @@ def main():
     ap.add_argument("--model", default="google/gemma-4-12B")
     ap.add_argument("--prompt-tokens", type=int, default=1024)
     ap.add_argument("--new-tokens", type=int, default=128)
-    ap.add_argument("--tiny-random", action="store_true", help="CPU self-test with a tiny random model")
+    ap.add_argument("--tiny-random", nargs="?", const="gemma4", choices=["gemma4", "unified"],
+                    help="CPU self-test with a tiny random model (gemma4 or gemma4_unified classes)")
+    ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
+                    help="cpu = Triton interpreter + fp16, for testing the plumbing on small checkpoints")
     args = ap.parse_args()
     if args.tiny_random:
-        args.device, args.dtype = "cpu", torch.float16
+        args.device = "cpu"
+    if args.device == "cpu":
+        args.dtype = torch.float16          # the Triton CPU interpreter computes bf16 dots incorrectly
         args.prompt_tokens, args.new_tokens = min(args.prompt_tokens, 70), min(args.new_tokens, 12)
     else:
-        assert torch.cuda.is_available(), "needs a GPU (or use --tiny-random)"
-        args.device, args.dtype = "cuda", torch.bfloat16
+        assert torch.cuda.is_available(), "needs a GPU (or use --tiny-random / --device cpu)"
+        args.dtype = torch.bfloat16
 
     import transformers
     print(f"transformers {transformers.__version__}, torch {torch.__version__}"
@@ -280,10 +312,11 @@ def main():
     model, tok = load(args)
     tc = text_config(model)
     assert getattr(tc, "attention_k_eq_v", False), "this checkpoint does not use K=V global attention"
-    attns = [m for m in model.modules() if isinstance(m, G.Gemma4TextAttention)]
+    attns = [m for m in model.modules() if isinstance(m, ATTN_CLASSES)]
     if not attns:
-        raise RuntimeError("no Gemma4TextAttention modules found: this transformers version differs from the "
-                           "tested one. Use: pip install transformers==5.24.1")
+        kinds = sorted({type(m).__name__ for m in model.modules() if "Attention" in type(m).__name__})
+        raise RuntimeError(f"no supported Gemma 4 text-attention modules found (patched: "
+                           f"{[c.__name__ for c in ATTN_CLASSES]}; model has: {kinds})")
     kv_layers = [a for a in attns if a.use_alternative_attention]
     producing = [a for a in kv_layers if not a.is_kv_shared_layer]
     n_pairs, head_dim = setup_rope(model)
