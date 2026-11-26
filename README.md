@@ -39,6 +39,7 @@ measurements.
 - `bench_kv_shared_decode.py`: GPU benchmark, 512 vs 640 vs SDPA (`--no-sdpa` to skip SDPA).
 - `gemma4_e2e_check.py`: end-to-end check inside a real Gemma 4 model (Hugging Face `transformers`): layer outputs,
   logits and generated tokens against stock HF, plus measured KV-cache memory. `--tiny-random` self-tests on CPU.
+- `chat.py`: ask a Gemma 4 K=V instruct model questions with the kernel on (or `--stock`); see below.
 - `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size); `python tune_kv_shared_decode.py 640` tunes the baseline.
 
 ```bash
@@ -138,6 +139,22 @@ identical tokens, and 0 bytes of global K/V in HF's cache. With RoPE frequencies
 (110% layer error, 42% top-1).
 
 The whole-model saving is smaller than 50%: sliding-window layers keep their own, window-capped K+V cache.
+
+## Asking the model questions
+`chat.py` loads an instruction-tuned Gemma 4 K=V checkpoint with the kernel on its global layers. Those layers keep
+only a v cache and decode through `kv_shared_decode`; sliding-window layers and the prompt prefill stay stock.
+It needs an NVIDIA GPU (~24 GB for `gemma-4-12B-it` in bf16).
+
+```bash
+python chat.py                                          # interactive (/reset clears, empty line quits)
+python chat.py --prompt "Explain rotary position embeddings in two sentences."
+python chat.py --stock --prompt "..."                   # same model, plain Hugging Face, for comparison
+python chat.py --temperature 0.7 --top-p 0.95           # sample instead of greedy
+```
+
+After each answer it prints the token count, decode speed and the size of the global v cache. Decode speed here is
+dominated by Hugging Face's Python overhead, not the kernel. `tests/test_e2e_tiny.py` checks that `chat.py` gives the
+same greedy tokens with and without the kernel on a tiny saved checkpoint.
 
 ## Integration notes
 - **Cache write:** store `v = RMSNorm(W_k x)` only. Never compute or store `k`.
