@@ -166,13 +166,17 @@ def load(args):
         torch.manual_seed(0)
         model = G.Gemma4ForCausalLM(cfg).to(dtype=args.dtype, device=args.device).eval()
         return model, None
-    from transformers import AutoTokenizer
-    try:
-        from transformers import AutoModelForImageTextToText as Auto
-        model = Auto.from_pretrained(args.model, dtype=args.dtype, device_map=args.device)
-    except (ValueError, KeyError):
-        from transformers import AutoModelForCausalLM as Auto
-        model = Auto.from_pretrained(args.model, dtype=args.dtype, device_map=args.device)
+    import importlib.util
+    from transformers import AutoConfig, AutoTokenizer
+    # pick the class from the checkpoint's config instead of guessing: multimodal checkpoints have a text_config
+    cfg = AutoConfig.from_pretrained(args.model)
+    cls = G.Gemma4ForConditionalGeneration if hasattr(cfg, "text_config") else G.Gemma4ForCausalLM
+    if importlib.util.find_spec("accelerate") is not None:
+        model = cls.from_pretrained(args.model, dtype=args.dtype, device_map=args.device)
+    else:
+        print("note: `accelerate` not installed; loading into CPU RAM first, then moving to the GPU "
+              "(pip install accelerate to load straight to the GPU)")
+        model = cls.from_pretrained(args.model, dtype=args.dtype).to(args.device)
     return model.eval(), AutoTokenizer.from_pretrained(args.model)
 
 
