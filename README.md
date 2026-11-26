@@ -10,8 +10,10 @@ registers for the `P·V` accumulation. Each cached token is read from HBM exactl
 | k_R + v, read by stock kernels through two overlapping views [2] | 640 | 37.5 % [1] |
 | **this kernel (v only)** | **512** | **50 %** |
 
-All counts are values per **token** per KV head, not tokens. The 640-value layout follows directly from the Gemma 4
-design: on the 384 unrotated dims `k_U = w_U ⊙ v_U`, and `w_U` is a constant that folds into the query, so only the
+Counts are cached **values** (tensor elements) per token per KV head, independent of the number format; at 16 bits per
+value (bf16/fp16), 1,024 / 640 / 512 values take 2,048 / 1,280 / 1,024 bytes.
+
+The 640-value layout follows directly from the Gemma 4 design: on the 384 unrotated dims `k_U = w_U ⊙ v_U`, and `w_U` is a constant that folds into the query, so only the
 128 rotated key dims `k_R` need storing next to `v`. The Gemma 4 technical report [1] states that key-as-value reuse
 plus p-RoPE reduce the global KV cache by up to 37.5%. Bainsla [2] stores this 640-value row in vLLM, reads it with
 unchanged attention kernels through two overlapping views, and measures the serving effect (Gemma 4 31B on A100).
