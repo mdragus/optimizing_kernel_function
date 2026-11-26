@@ -58,7 +58,7 @@ def sample(logits, temperature, top_p, gen):
 
 
 @torch.no_grad()
-def generate(model, tok, ids, args, stops, gen, stream=True):
+def generate(model, tok, ids, args, stops, gen, global_layers, stream=True):
     E.State.reset("hf" if args.stock else "lean", ids.shape[1] + args.max_new_tokens + 1)
     logits, cache = E.forward(model, ids, None)
     out, printed = [], ""
@@ -76,8 +76,9 @@ def generate(model, tok, ids, args, stops, gen, stream=True):
         logits, cache = E.forward(model, torch.tensor([[nxt]], device=ids.device), cache)
     sync()
     dt = time.perf_counter() - t0
+    hf_global = E.hf_global_cache_bytes(cache, global_layers)   # K/V Hugging Face holds for global layers
     del cache
-    return out, dt
+    return out, dt, hf_global
 
 
 def main():
@@ -101,6 +102,9 @@ def main():
     if not getattr(tc, "attention_k_eq_v", False) and not args.stock:
         sys.exit(f"{args.model} does not use K=V global attention; the kernel does not apply (try --stock)")
     E.setup_rope(model)
+    # global layers that own a cache (KV-sharing consumers reuse another layer's)
+    global_layers = [m.layer_idx for m in model.modules()
+                     if isinstance(m, E.ATTN_CLASSES) and not m.is_sliding and not m.is_kv_shared_layer]
     stops = stop_ids(model, tok)
     gen = torch.Generator().manual_seed(args.seed)
     print(f"{args.model}: {'stock Hugging Face' if args.stock else '512-value kernel on global layers'}"
@@ -109,12 +113,17 @@ def main():
     def answer(messages):
         ids = prompt_to_ids(tok, messages, args.device) if tok is not None else \
             torch.randint(3, tc.vocab_size, (1, 16), generator=gen).to(args.device)
-        out, dt = generate(model, tok, ids, args, stops, gen)
+        out, dt, hf_global = generate(model, tok, ids, args, stops, gen, global_layers)
         if tok is None:
             print(out, end="")
-        kv = sum(vc.used_bytes() for vc in E.State.vcaches.values())
-        print(f"\n[{len(out)} tokens, {len(out) / max(dt, 1e-9):.1f} tok/s, prompt {ids.shape[1]} tokens"
-              + ("" if args.stock else f", global v cache {kv / 2**20:.2f} MiB") + "]")
+        mib = lambda b: "n/a" if b is None else f"{b / 2**20:.2f} MiB"
+        if args.stock:
+            cache_info = f"global-layer cache: {mib(hf_global)} of K+V in Hugging Face's cache"
+        else:
+            v = sum(vc.used_bytes() for vc in E.State.vcaches.values())
+            cache_info = f"global-layer cache: {mib(v)} of v only (Hugging Face's cache holds {mib(hf_global)})"
+        print(f"\n[{len(out)} tokens, {len(out) / max(dt, 1e-9):.1f} tok/s, prompt {ids.shape[1]} tokens; "
+              f"{cache_info}]")
         return tok.decode(out, skip_special_tokens=True) if tok is not None else ""
 
     if args.prompt:
