@@ -122,11 +122,17 @@ The whole-model saving is smaller than 50%: sliding-window layers keep their own
 - `sm_scale` defaults to `1/√D`. Pass the model's own value. Gemma 3/4-style q/k-norm models usually use `1.0`; check the config.
 
 ## Status
-- **Correctness:** v1 passes on an RTX 4090 in fp16 and bf16. v2 passes in the Triton CPU interpreter (fp16):
-  GQA, ragged batches, a 1-token sequence, empty splits, a shuffled paged block table, both layouts, automatic
-  split sizing, and positions around 200K. At 200K the kernel is *closer* to an fp64-angle reference (2.5e-3) than an
-  HF-style fp32-angle reference is (3.5e-3); the larger test error there is fp32 angle quantization in the reference.
-  A negative control (positions off by one) fails as it should.
-- **Performance, RTX 4090 (≈1,008 GB/s peak):** v1 reached 40–235 GB/s. v2 reaches 500–740 GB/s with the old defaults
-  and **858 GB/s (85% of peak)** at B=4, L=32K with tuned settings (block_n=16, 8 warps, 3 stages, automatic split),
-  which are now the defaults. Still to measure: the 512-vs-640 comparison on a GPU, and H100.
+- **Inside the real `google/gemma-4-12B`** (RTX 4090 24 GB, bf16, transformers 5.24.1, 1,024-token prompt + 128 decode
+  steps): `gemma4_e2e_check.py` **PASS**.
+  - Layer check: 1,024 kernel calls (8 global layers × 128 steps), max relative error 1.75% (mean 0.35%) against HF's
+    attention output. This is bf16 rounding.
+  - Logits (teacher-forced): 100% top-1 agreement, mean KL 7.6e-5 (max 7.6e-3).
+  - Lean run with no global K/V in HF's cache: 128/128 greedy tokens identical to stock HF. The default prompt is a
+    repeated paragraph (an easy copy task); `--prompt-file` takes real text.
+  - Global KV cache: 18.00 MiB (HF K+V) → **9.00 MiB** (v only), measured, at 1,152 tokens: 8 KB/token saved, about
+    1 GB per 128K-token sequence. Peak GPU memory didn't drop at this length (weights and prefill buffers dominate).
+- **Kernel tests:** v1 passes on an RTX 4090 (fp16, bf16). v2 passes in the Triton CPU interpreter (fp16), including both
+  layouts (512 and 640), positions around 200K and automatic split sizing. v2 in bf16 on a GPU is covered by the Gemma run above.
+- **Performance, RTX 4090 (≈1,008 GB/s peak):** v1 reached 40–235 GB/s. v2 reaches about 630–790 GB/s on the benchmark
+  shapes and **858 GB/s (85% of peak)** at B=4, L=32K with tuned settings (now the defaults). Still to measure: the
+  512-vs-640 comparison on a GPU, long-context peak memory on a ≥48 GB GPU, and H100.

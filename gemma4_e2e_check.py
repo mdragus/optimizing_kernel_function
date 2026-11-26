@@ -247,6 +247,10 @@ def prompt_ids(args, tok, device, vocab):
     if tok is None:
         g = torch.Generator().manual_seed(1)
         return torch.randint(3, vocab, (1, args.prompt_tokens), generator=g).to(device)
+    if args.prompt_file:
+        with open(args.prompt_file) as f:
+            ids = tok(f.read(), return_tensors="pt").input_ids[:, : args.prompt_tokens]
+        return ids.to(device)
     para = ("The history of computing is a story of trading one scarce resource for another. Early machines "
             "were limited by memory, later ones by bandwidth, and modern accelerators spend most of their "
             "time waiting for data rather than computing on it. ")
@@ -306,6 +310,8 @@ def main():
     ap.add_argument("--model", default="google/gemma-4-12B")
     ap.add_argument("--prompt-tokens", type=int, default=1024)
     ap.add_argument("--new-tokens", type=int, default=128)
+    ap.add_argument("--prompt-file", help="text file to use as the prompt (default: a repeated built-in paragraph, "
+                                          "which makes greedy decoding an easy copy task)")
     ap.add_argument("--tiny-random", nargs="?", const="gemma4", choices=["gemma4", "unified"],
                     help="CPU self-test with a tiny random model (gemma4 or gemma4_unified classes)")
     ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
