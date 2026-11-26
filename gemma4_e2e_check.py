@@ -186,10 +186,18 @@ def text_config(model):
 
 
 def setup_rope(model):
-    rot = next(m for m in model.modules() if isinstance(m, G.Gemma4TextRotaryEmbedding))
-    inv = getattr(rot, "full_attention_inv_freq").float()
-    scale = getattr(rot, "full_attention_attention_scaling")
+    # find the global-layer RoPE frequencies by buffer name, not by class (class names vary across versions)
+    found = [(n, b) for n, b in model.named_buffers()
+             if n.endswith("full_attention_inv_freq") and "original" not in n and "vision" not in n]
+    if not found:
+        names = [n for n, _ in model.named_buffers() if "inv_freq" in n]
+        raise RuntimeError(f"no 'full_attention_inv_freq' buffer in this transformers version; inv_freq buffers: "
+                           f"{names}. Use the tested version: pip install transformers==5.24.1")
+    name, inv = found[0]
+    owner = model.get_submodule(name.rsplit(".", 1)[0]) if "." in name else model
+    scale = getattr(owner, "full_attention_attention_scaling", 1.0)
     assert float(scale) == 1.0, f"unexpected RoPE attention scaling {scale}"
+    inv = inv.float()
     n_pairs = int((inv > 0).sum())
     assert torch.all(inv[:n_pairs] > 0) and torch.all(inv[n_pairs:] == 0), "unexpected p-RoPE layout"
     State.inv_freq = inv[:n_pairs].contiguous()
@@ -266,10 +274,16 @@ def main():
         assert torch.cuda.is_available(), "needs a GPU (or use --tiny-random)"
         args.device, args.dtype = "cuda", torch.bfloat16
 
+    import transformers
+    print(f"transformers {transformers.__version__}, torch {torch.__version__}"
+          + ("" if transformers.__version__ == "5.24.1" else "   (tested with transformers 5.24.1)"))
     model, tok = load(args)
     tc = text_config(model)
     assert getattr(tc, "attention_k_eq_v", False), "this checkpoint does not use K=V global attention"
     attns = [m for m in model.modules() if isinstance(m, G.Gemma4TextAttention)]
+    if not attns:
+        raise RuntimeError("no Gemma4TextAttention modules found: this transformers version differs from the "
+                           "tested one. Use: pip install transformers==5.24.1")
     kv_layers = [a for a in attns if a.use_alternative_attention]
     producing = [a for a in kv_layers if not a.is_kv_shared_layer]
     n_pairs, head_dim = setup_rope(model)

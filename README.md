@@ -93,7 +93,7 @@ Of the Gemma 4 checkpoints, `gemma-4-12B`, `26B-A4B` and `31B` set `attention_k_
 `gemma-4-12B` fits a 48 GB GPU in bf16 (global layers: 16 query heads sharing 1 KV head).
 
 ```bash
-pip install -U "transformers>=5.24.1" huggingface_hub
+pip install transformers==5.24.1 accelerate huggingface_hub
 python gemma4_e2e_check.py --model google/gemma-4-12B --prompt-tokens 1024 --new-tokens 128
 ```
 
