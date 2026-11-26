@@ -17,6 +17,7 @@ assert torch.cuda.is_available(), "benchmark needs a GPU"
 run_sdpa = "--no-sdpa" not in sys.argv
 dev, dt = "cuda", torch.bfloat16
 D, n_pairs, PAGE = 512, 64, 64
+SM_SCALE = 1.0          # Gemma 4's attention scaling
 inv_freq = (1.0 / 1e6 ** (torch.arange(n_pairs).float() * 2 / D)).to(dev)
 
 props = torch.cuda.get_device_properties(0)
@@ -40,14 +41,14 @@ for B, Hq, Hkv, L in shapes:
 
     v_cache = torch.randn(pages, PAGE, Hkv, D, device=dev, dtype=dt)
     ms512 = triton.testing.do_bench(
-        lambda: kv_shared_decode(q, w, v_cache, bt, lens, inv_freq, max_seq_len=L))
+        lambda: kv_shared_decode(q, w, v_cache, bt, lens, inv_freq, sm_scale=SM_SCALE, max_seq_len=L))
     gb512 = v_cache.numel() * v_cache.element_size() / ms512 / 1e6
     del v_cache
 
-    # timing only, so random contents are fine (build_kr640_cache makes a real one; see the test)
+    # timing only, so random contents are fine (reference.build_kr640_cache makes a real one)
     kv640 = torch.randn(pages, PAGE, Hkv, 2 * n_pairs + D, device=dev, dtype=dt)
     ms640 = triton.testing.do_bench(
-        lambda: kv_kr640_decode(q, w, kv640, bt, lens, inv_freq, max_seq_len=L))
+        lambda: kv_kr640_decode(q, w, kv640, bt, lens, inv_freq, sm_scale=SM_SCALE, max_seq_len=L))
     gb640 = kv640.numel() * kv640.element_size() / ms640 / 1e6
     del kv640
 

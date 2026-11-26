@@ -28,7 +28,7 @@ for bn in (16, 32):
                 tag = f"block_n={bn:2d} warps={nw} stages={ns} split={str(tps):>4}"
                 try:
                     ms = triton.testing.do_bench(lambda: fn(
-                        q, w, vc, bt, lens, inv, max_seq_len=L, block_n=bn, num_warps=nw,
+                        q, w, vc, bt, lens, inv, sm_scale=1.0, max_seq_len=L, block_n=bn, num_warps=nw,
                         num_stages=ns, tokens_per_split=tps))
                     results.append((ms, tag))
                     print(f"{tag}: {ms:.3f} ms  {nbytes / ms / 1e6:.0f} GB/s", flush=True)

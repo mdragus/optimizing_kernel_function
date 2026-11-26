@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  cpu:
+    # No GPU on GitHub-hosted runners: the kernels run in the Triton CPU interpreter (fp16).
+    # GPU-only tests (bf16, compile-cache check) are skipped here; run `pytest tests/` on a GPU machine for those.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (CPU PyTorch + the versions the GPU results were measured with)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install triton==3.4.0 transformers==5.24.1 numpy pytest
+      - name: Run tests (Triton interpreter)
+        env:
+          TRITON_INTERPRET: "1"
+        run: pytest -q tests/

@@ -39,6 +39,7 @@ except ImportError:
 ATTN_CLASSES = tuple(c for c in (G.Gemma4TextAttention, getattr(GU, "Gemma4UnifiedTextAttention", None)) if c)
 
 from kv_shared_decode import kv_shared_decode
+from reference import RopeLayout, keys_from_v
 
 PAGE = 64
 
@@ -106,13 +107,13 @@ def _kernel_attention(attn, q, vc):
     return o.reshape(1, 1, -1)
 
 
-def _torch_attention_from_v(attn, q, vc, cos_all, sin_all):
-    """Prefill path of the lean run: rebuild K = RoPE(w * v) for the cached tokens and run causal SDPA.
-    q: [1, Tq, Hq, D] are the LAST Tq positions of the vc.len cached ones."""
+def _torch_attention_from_v(attn, q, vc):
+    """Prefill path of the lean run: rebuild K = RoPE(w * v) for the cached tokens (reference.keys_from_v) and run
+    causal SDPA. q: [1, Tq, Hq, D] are the LAST Tq positions of the vc.len cached ones (positions 0..L-1)."""
     L, Tq = vc.len, q.shape[1]
     v = vc.tokens()[None]                                                     # [1, L, Hkv, D]
-    k = (v.float() * vc.w.float()).to(q.dtype)
-    k = _rope_fn(attn)(k, cos_all[:, :L], sin_all[:, :L], unsqueeze_dim=2)
+    pos = torch.arange(L, device=q.device)[None, :, None]
+    k = keys_from_v(v, vc.w, pos, State.inv_freq, RopeLayout.HALF_SPLIT).to(q.dtype)
     q_pos = torch.arange(L - Tq, L, device=q.device)[:, None]
     allowed = torch.arange(L, device=q.device)[None, :] <= q_pos               # [Tq, L]
     o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
@@ -159,7 +160,7 @@ def patched_forward(self, hidden_states, position_embeddings=None, attention_mas
         out = _kernel_attention(self, q, vc)
     else:
         # cos/sin for all cached positions: during prefill the model computed them for positions 0..T-1
-        out = _torch_attention_from_v(self, q, vc, cos, sin) if vc.len == T else None
+        out = _torch_attention_from_v(self, q, vc) if vc.len == T else None
         assert out is not None, "lean prefill expects the whole prompt in one forward pass"
     return self.o_proj(out), None
 
@@ -314,6 +315,8 @@ def main():
                                           "which makes greedy decoding an easy copy task)")
     ap.add_argument("--tiny-random", nargs="?", const="gemma4", choices=["gemma4", "unified"],
                     help="CPU self-test with a tiny random model (gemma4 or gemma4_unified classes)")
+    ap.add_argument("--sabotage-rope", action="store_true",
+                    help="for tests: feed the kernel RoPE frequencies that are 1%% off; the check must then FAIL")
     ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
                     help="cpu = Triton interpreter + fp16, for testing the plumbing on small checkpoints")
     args = ap.parse_args()
@@ -340,6 +343,8 @@ def main():
     kv_layers = [a for a in attns if a.use_alternative_attention]
     producing = [a for a in kv_layers if not a.is_kv_shared_layer]
     n_pairs, head_dim = setup_rope(model)
+    if args.sabotage_rope:
+        State.inv_freq = State.inv_freq * 1.01
     n_kv = producing[0].k_proj.out_features // producing[0].head_dim
     print(f"model: {args.model if not args.tiny_random else 'tiny random Gemma 4'}  |  layers: {len(attns)}, "
           f"global K=V layers: {len(kv_layers)} ({len(producing)} with their own cache), "
@@ -403,7 +408,8 @@ def main():
     ok = max(errs) < 5e-2 and top1 >= 0.97 and kl.mean() < 1e-2 and (lean_hf_global or 0) == 0 \
         and v_bytes > 0 and calls > 0
     print("\nRESULT:", "PASS" if ok else "CHECK THE NUMBERS ABOVE")
+    return ok
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)

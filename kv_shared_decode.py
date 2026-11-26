@@ -24,12 +24,14 @@ Cache layout (vLLM-style paged): cache[num_pages, PAGE_SIZE, H_kv, D], block_tab
 """
 import functools
 import math
+
 import torch
 import triton
 import triton.language as tl
 
-LAYOUT_HALF_SPLIT = 0   # pairs (i, i + D/2), i < n_pairs  -> HF "proportional" p-RoPE (Gemma 4 global)
-LAYOUT_LEADING = 1      # pairs (i, i + R/2) inside the first R dims (GPT-NeoX partial_rotary_factor)
+from reference import RopeLayout, partner_offset
+
+LOG2E = 1.4426950408889634
 
 
 @triton.jit
@@ -112,12 +114,17 @@ def _kv_shared_decode_split_kernel(
             v_b = tl.load(row + ROT_B + offs_r[None, :], mask=mask_n[:, None], other=0.0).to(tl.float32)
 
             # (2) rebuild the 128 rotary key dims in registers.  cos/sin via angle addition.
-            base = (n0 + pos_off).to(tl.float32) * inv_freq                                 # [64]
-            # reduce to [-pi, pi] (Cody-Waite, 2pi = C1 + C2 with C1 exact in few bits) so sin/cos
-            # never take libdevice's slow Payne-Hanek path for |angle| > ~1e5 (positions > ~100K).
+            # angle = pos * inv_freq, kept exact: pos (< 2^24) and inv_freq are fp32, so the product is
+            # base + err exactly, with err recovered by one fma. (A plain fp32 product is off by up to
+            # ~0.008 rad at pos ~ 2e5, which a sharp softmax with Gemma 4's scale 1.0 can see.)
+            posf = (n0 + pos_off).to(tl.float32)
+            base = posf * inv_freq                                                          # [64]
+            err = tl.fma(posf, inv_freq, -base)
+            # reduce to [-pi, pi] (Cody-Waite: 2pi = C1 + C2, C1 has 8 significant bits so kq * C1 is exact
+            # for kq < 2^16, i.e. angles up to ~4e5 rad) so sin/cos never take libdevice's slow path.
             kq = tl.floor(base * 0.15915494309189535 + 0.5)                                # round(base/2pi)
             base = tl.fma(kq, -6.28125, base)
-            base = tl.fma(kq, -0.0019353071795864769, base)
+            base = tl.fma(kq, -0.0019353071795864769, base) + err
             cb = tl.cos(base)[None, :]
             sb = tl.sin(base)[None, :]
             c = cb * cos_t - sb * sin_t
@@ -154,105 +161,129 @@ def _kv_shared_decode_split_kernel(
 @triton.jit
 def _combine_splits_kernel(
     PartAcc, PartM, PartL, Out,
+    nsplit,                       # runtime: changes with max_seq_len, so it must not trigger recompiles
     s_ab, s_ah, s_as, s_mb, s_mh, s_ob, s_oh,
-    H_Q: tl.constexpr, NSPLIT: tl.constexpr, NSPLIT_PAD: tl.constexpr, D: tl.constexpr,
+    H_Q: tl.constexpr, D: tl.constexpr, SPLIT_BLOCK: tl.constexpr,
 ):
+    """out[b, h] = sum_s exp2(m_s - m_max) acc_s / sum_s exp2(m_s - m_max) l_s, over the splits s."""
     pid = tl.program_id(0)
     b = pid // H_Q
     h = pid % H_Q
-    offs_s = tl.arange(0, NSPLIT_PAD)
-    mask_s = offs_s < NSPLIT
-    m = tl.load(PartM + b * s_mb + h * s_mh + offs_s, mask=mask_s, other=float("-inf"))
-    l = tl.load(PartL + b * s_mb + h * s_mh + offs_s, mask=mask_s, other=0.0)
-    m_max = tl.max(m, 0)
-    w = tl.where(m > float("-inf"), tl.exp2(m - m_max), 0.0)      # empty splits contribute 0
+    ml = b * s_mb + h * s_mh
+    offs = tl.arange(0, SPLIT_BLOCK)
     offs_d = tl.arange(0, D)
-    acc = tl.load(PartAcc + b * s_ab + h * s_ah + offs_s[:, None] * s_as + offs_d[None, :],
-                  mask=mask_s[:, None], other=0.0)
-    o = tl.sum(acc * w[:, None], 0) / tl.sum(l * w, 0)
+    # pass 1: global running max over the splits
+    m_max = float("-inf")
+    for s0 in range(0, nsplit, SPLIT_BLOCK):
+        m = tl.load(PartM + ml + s0 + offs, mask=s0 + offs < nsplit, other=float("-inf"))
+        m_max = tl.maximum(m_max, tl.max(m, 0))
+    m_max = tl.where(m_max > float("-inf"), m_max, 0.0)        # all splits empty (seq_len 0): avoid -inf - -inf
+    # pass 2: rescale and sum. Empty splits (m = -inf, l = 0) contribute nothing.
+    acc = tl.zeros([D], tl.float32)
+    l_sum = 0.0
+    for s0 in range(0, nsplit, SPLIT_BLOCK):
+        mask = s0 + offs < nsplit
+        m = tl.load(PartM + ml + s0 + offs, mask=mask, other=float("-inf"))
+        l = tl.load(PartL + ml + s0 + offs, mask=mask, other=0.0)
+        wgt = tl.where(m > float("-inf"), tl.exp2(m - m_max), 0.0)
+        a = tl.load(PartAcc + b * s_ab + h * s_ah + (s0 + offs)[:, None] * s_as + offs_d[None, :],
+                    mask=mask[:, None], other=0.0)
+        acc += tl.sum(a * wgt[:, None], 0)
+        l_sum += tl.sum(l * wgt, 0)
+    # l_sum == 0 only for an empty sequence (seq_len 0): output zeros instead of NaN
+    o = acc / tl.where(l_sum > 0.0, l_sum, 1.0)
     tl.store(Out + b * s_ob + h * s_oh + offs_d, o.to(Out.dtype.element_ty))
 
 
 # ----------------------------------------------------------------------------------------------------
-def rope_pairs(D, n_pairs, layout):
-    """(first, partner) index tensors of the rotated pairs, matching HF rotate_half convention."""
-    i = torch.arange(n_pairs)
-    return i, i + _rot_b(D, n_pairs, layout)
-
-
-def _rot_b(D, n_pairs, layout):
-    return D // 2 if layout == LAYOUT_HALF_SPLIT else n_pairs
-
-
 @functools.lru_cache(maxsize=None)
 def _num_sms(device_index):
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, **kw):
+def kv_shared_decode(q, w, v_cache, block_table, seq_lens, inv_freq, *, sm_scale, **kw):
     """
-    512-value path: the cache holds ONLY v.
-    q:           [B, Hq, D]   decode query (already RoPE'd at its own position, q-norm applied)
-    w:           [D]          the k-norm weight (effective multiplier, e.g. 1+weight if that convention)
-    v_cache:     [num_pages, PAGE, Hkv, D]
-    block_table: [B, max_pages] int32;  seq_lens: [B] int32;  inv_freq: [n_pairs] fp32
-    keyword args: max_seq_len (python int, avoids a GPU->CPU sync), pos_offset, sm_scale, layout,
-                  block_n, tokens_per_split, num_warps, num_stages
-    returns      [B, Hq, D]
+    Decode attention with a 512-value cache that holds ONLY v; the rotary key dims are rebuilt in registers.
+
+    q:           [B, Hq, D]  fp16/bf16, last dim contiguous. Decode query, q-norm applied, RoPE'd at its own position.
+    w:           [D]         the k-norm weight as a plain multiplier (k = RoPE(w * v)).
+    v_cache:     [num_pages, PAGE, Hkv, D], same dtype as q, last dim contiguous.
+    block_table: [B, max_pages] int32;  seq_lens: [B] int32 (>= 1);  inv_freq: [n_pairs] fp32 (> 0).
+    sm_scale:    required, no default: Gemma 4 uses 1.0, not 1/sqrt(D). A wrong scale gives plausible but wrong output.
+    keyword-only options:
+      max_seq_len    python int >= max(seq_lens). Pass it to avoid a GPU->CPU sync; it is NOT checked against seq_lens.
+      pos_offset     [B] int32, RoPE position of cache slot 0 (default 0).
+      layout         RopeLayout (default HALF_SPLIT, Gemma 4).
+      block_n, tokens_per_split, num_warps, num_stages   tuning (defaults tuned on an RTX 4090).
+    returns      [B, Hq, D] in q's dtype.
     """
-    return _decode(q, w, v_cache, block_table, seq_lens, inv_freq, kr_stored=False, **kw)
+    return _decode(q, w, v_cache, block_table, seq_lens, inv_freq, kr_stored=False, sm_scale=sm_scale, **kw)
 
 
-def kv_kr640_decode(q, w, kv_cache, block_table, seq_lens, inv_freq, **kw):
+def kv_kr640_decode(q, w, kv_cache, block_table, seq_lens, inv_freq, *, sm_scale, **kw):
     """
-    640-value baseline (the arXiv:2611.23035 layout), same kernel design, for a like-for-like comparison.
-    kv_cache: [num_pages, PAGE, Hkv, 2*n_pairs + D] = [k_A (64) | k_B (64) | v (512)] per token, where
-    k_A/k_B are the rotated key dims stored at write time (see build_kr640_cache). Other args as above.
+    Same kernel on the 640-value layout, for a like-for-like comparison: kv_cache is
+    [num_pages, PAGE, Hkv, 2*n_pairs + D] = [k_A | k_B | v] per token, with the rotated key dims stored at write
+    time (see reference.build_kr640_cache). Other arguments as in kv_shared_decode.
     """
-    return _decode(q, w, kv_cache, block_table, seq_lens, inv_freq, kr_stored=True, **kw)
+    return _decode(q, w, kv_cache, block_table, seq_lens, inv_freq, kr_stored=True, sm_scale=sm_scale, **kw)
 
 
-def build_kr640_cache(v_cache, w, block_table, seq_lens, inv_freq, pos_offset=None,
-                      layout=LAYOUT_HALF_SPLIT):
-    """Convert a 512-value v cache into the 640-value [k_A | k_B | v] cache (what a model would write)."""
-    P, PAGE, Hkv, D = v_cache.shape
-    n_pairs = inv_freq.numel()
-    rot_b = _rot_b(D, n_pairs, layout)
-    B, max_pages = block_table.shape
-    if pos_offset is None:
-        pos_offset = torch.zeros(B, dtype=torch.int32, device=v_cache.device)
-    # position of every physical slot (slots no sequence uses get position 0)
-    pos = torch.zeros(P, PAGE, dtype=torch.float32, device=v_cache.device)
-    slot = torch.arange(max_pages * PAGE, device=v_cache.device)
-    for bi in range(B):
-        L = int(seq_lens[bi])
-        tok = slot[:L]
-        pos[block_table[bi, tok // PAGE].long(), tok % PAGE] = (tok + int(pos_offset[bi])).float()
-    ang = pos[:, :, None, None] * inv_freq.float().to(v_cache.device)          # [P, PAGE, 1, n_pairs]
-    c, s = torch.cos(ang), torch.sin(ang)
-    x_a = v_cache[..., :n_pairs].float() * w[:n_pairs].float()
-    x_b = v_cache[..., rot_b:rot_b + n_pairs].float() * w[rot_b:rot_b + n_pairs].float()
-    k_a = x_a * c - x_b * s
-    k_b = x_b * c + x_a * s
-    return torch.cat([k_a.to(v_cache.dtype), k_b.to(v_cache.dtype), v_cache], dim=-1).contiguous()
+def _check_inputs(q, w, cache, block_table, seq_lens, inv_freq, pos_offset, sm_scale, kr_stored, layout,
+                  block_n, max_seq_len):
+    """Cheap checks only (no GPU->CPU sync). Raises ValueError with the offending argument named."""
+    def need(cond, msg):
+        if not cond:
+            raise ValueError(msg)
 
-
-def _decode(q, w, cache, block_table, seq_lens, inv_freq, *, kr_stored, max_seq_len=None,
-            pos_offset=None, sm_scale=None, layout=LAYOUT_HALF_SPLIT, block_n=16,
-            tokens_per_split=None, num_warps=8, num_stages=3):
+    need(q.dim() == 3, f"q must be [B, Hq, D], got shape {tuple(q.shape)}")
+    need(cache.dim() == 4, f"cache must be [num_pages, PAGE, Hkv, width], got shape {tuple(cache.shape)}")
     B, Hq, D = q.shape
-    _, PAGE, Hkv, Dc = cache.shape
+    _, PAGE, Hkv, width = cache.shape
     n_pairs = inv_freq.numel()
-    assert Dc == (D + 2 * n_pairs if kr_stored else D) and Hq % Hkv == 0
-    rot_b = _rot_b(D, n_pairs, layout)
-    assert rot_b + n_pairs <= D and rot_b >= n_pairs
-    assert PAGE % block_n == 0
-    G = Hq // Hkv
-    G_PAD = max(16, triton.next_power_of_2(G))          # tl.dot needs M >= 16
-    if sm_scale is None:
-        sm_scale = 1.0 / math.sqrt(D)
+    need(q.dtype in (torch.float16, torch.bfloat16), f"q must be fp16/bf16, got {q.dtype}")
+    need(cache.dtype == q.dtype, f"cache dtype {cache.dtype} must match q dtype {q.dtype}")
+    need(w.dim() == 1 and w.numel() == D, f"w must be [{D}], got shape {tuple(w.shape)}")
+    need(inv_freq.dim() == 1 and inv_freq.dtype == torch.float32, "inv_freq must be a 1-D fp32 tensor")
+    need(block_table.dim() == 2 and block_table.shape[0] == B and block_table.dtype == torch.int32,
+         f"block_table must be [{B}, max_pages] int32, got {tuple(block_table.shape)} {block_table.dtype}")
+    need(seq_lens.dim() == 1 and seq_lens.shape[0] == B and seq_lens.dtype == torch.int32,
+         f"seq_lens must be [{B}] int32, got {tuple(seq_lens.shape)} {seq_lens.dtype}")
+    need(pos_offset.dim() == 1 and pos_offset.shape[0] == B and pos_offset.dtype == torch.int32,
+         f"pos_offset must be [{B}] int32, got {tuple(pos_offset.shape)} {pos_offset.dtype}")
+    # the kernel indexes the last dimension as contiguous
+    for name, t in (("q", q), ("w", w), ("cache", cache), ("inv_freq", inv_freq)):
+        need(t.stride(-1) == 1, f"{name} must be contiguous in its last dimension (stride {t.stride(-1)})")
+    for name, t in (("w", w), ("cache", cache), ("block_table", block_table), ("seq_lens", seq_lens),
+                    ("inv_freq", inv_freq), ("pos_offset", pos_offset)):
+        need(t.device == q.device, f"{name} is on {t.device}, q is on {q.device}")
+    need(Hq % Hkv == 0, f"query heads ({Hq}) must be a multiple of KV heads ({Hkv})")
+    need(width == (D + 2 * n_pairs if kr_stored else D),
+         f"cache width {width} != {'D + 2*n_pairs' if kr_stored else 'D'} ({D}, n_pairs={n_pairs})")
+    need(D & (D - 1) == 0 and n_pairs & (n_pairs - 1) == 0, "D and n_pairs must be powers of two")
+    off = partner_offset(D, n_pairs, layout)
+    need(n_pairs <= off and off + n_pairs <= D, f"rotary pairs don't fit: n_pairs={n_pairs}, D={D}, {layout!r}")
+    need(PAGE % block_n == 0, f"page size {PAGE} must be a multiple of block_n {block_n}")
+    need(isinstance(sm_scale, (int, float)) and math.isfinite(sm_scale) and sm_scale > 0,
+         f"sm_scale must be a positive finite number, got {sm_scale!r}")
+    if max_seq_len is not None:
+        need(block_table.shape[1] * PAGE >= max_seq_len,
+             f"block_table holds {block_table.shape[1] * PAGE} tokens < max_seq_len {max_seq_len}")
+
+
+def _decode(q, w, cache, block_table, seq_lens, inv_freq, *, kr_stored, sm_scale, max_seq_len=None,
+            pos_offset=None, layout=RopeLayout.HALF_SPLIT, block_n=16, tokens_per_split=None,
+            num_warps=8, num_stages=3):
+    B, Hq, D = q.shape
     if pos_offset is None:
         pos_offset = torch.zeros(B, dtype=torch.int32, device=q.device)
+    layout = RopeLayout(layout)
+    _check_inputs(q, w, cache, block_table, seq_lens, inv_freq, pos_offset, sm_scale, kr_stored, layout,
+                  block_n, max_seq_len)
+    _, PAGE, Hkv, _ = cache.shape
+    n_pairs = inv_freq.numel()
+    G = Hq // Hkv
+    G_PAD = max(16, triton.next_power_of_2(G))          # tl.dot needs M >= 16
     if max_seq_len is None:
         max_seq_len = int(seq_lens.max().item())        # GPU->CPU sync; pass max_seq_len to avoid
     max_seq_len = max(1, max_seq_len)
@@ -273,22 +304,22 @@ def _decode(q, w, cache, block_table, seq_lens, inv_freq, *, kr_stored, max_seq_
     _kv_shared_decode_split_kernel[(B * Hkv, nsplit)](
         q, w, cache, block_table, seq_lens, pos_offset, inv_freq,
         part_acc, part_m, part_l,
-        sm_scale * 1.4426950408889634, tokens_per_split,
+        sm_scale * LOG2E, tokens_per_split,
         q.stride(0), q.stride(1),
         cache.stride(0), cache.stride(1), cache.stride(2),
         block_table.stride(0),
         part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
         part_m.stride(0), part_m.stride(1),
-        H_KV=Hkv, G=G, G_PAD=G_PAD, D=D, N_PAIRS=n_pairs, ROT_B=rot_b,
+        H_KV=Hkv, G=G, G_PAD=G_PAD, D=D, N_PAIRS=n_pairs, ROT_B=partner_offset(D, n_pairs, layout),
         PAGE=PAGE, BLOCK_N=block_n, KR_STORED=kr_stored,
         num_warps=num_warps, num_stages=num_stages,
     )
     out = torch.empty_like(q)
     _combine_splits_kernel[(B * Hq,)](
-        part_acc, part_m, part_l, out,
+        part_acc, part_m, part_l, out, nsplit,
         part_acc.stride(0), part_acc.stride(1), part_acc.stride(2),
         part_m.stride(0), part_m.stride(1), out.stride(0), out.stride(1),
-        H_Q=Hq, NSPLIT=nsplit, NSPLIT_PAD=triton.next_power_of_2(nsplit), D=D,
+        H_Q=Hq, D=D, SPLIT_BLOCK=16,
         num_warps=4,
     )
     return out

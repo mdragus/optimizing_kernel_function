@@ -11,17 +11,21 @@ registers for the `P·V` accumulation. Each cached token is read from HBM exactl
 | **this kernel (v only)** | **512** | **50 %** |
 
 ## Files
-- `kv_shared_decode.py`: the split-K (flash-decoding) Triton kernel, the split-combine kernel and the Python wrappers:
-  `kv_shared_decode` (512 values, v only) and `kv_kr640_decode` (640-value baseline), plus `build_kr640_cache`.
-- `test_kv_shared_decode.py`: correctness test against a PyTorch reference that builds K explicitly.
+- `kv_shared_decode.py`: the split-K (flash-decoding) Triton kernel, the split-combine kernel and the Python wrappers
+  `kv_shared_decode` (512 values, v only) and `kv_kr640_decode` (640-value baseline). Inputs are validated
+  (shapes, dtypes, contiguity, devices) and **`sm_scale` is required**: Gemma 4 uses 1.0, not 1/√D.
+- `reference.py`: the single plain-PyTorch definition of the math (RoPE, K = RoPE(w·v), attention, the 640-value cache
+  builder). Every test compares against it, and `tests/test_reference.py` checks it against Hugging Face's Gemma 4.
+- `tests/`: pytest suite. It runs on CPU through the Triton interpreter (automatic without a GPU), or on a GPU, which adds
+  the bf16 and compile-cache tests. CI runs it on every push (`.github/workflows/tests.yml`).
 - `bench_kv_shared_decode.py`: GPU benchmark, 512 vs 640 vs SDPA (`--no-sdpa` to skip SDPA).
 - `gemma4_e2e_check.py`: end-to-end check inside a real Gemma 4 model (Hugging Face `transformers`): layer outputs,
   logits and generated tokens against stock HF, plus measured KV-cache memory. `--tiny-random` self-tests on CPU.
 - `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size); `python tune_kv_shared_decode.py 640` tunes the baseline.
 
 ```bash
-TRITON_INTERPRET=1 python test_kv_shared_decode.py   # CPU, no GPU needed
-python test_kv_shared_decode.py                      # GPU (also tests bf16)
+pip install pytest
+pytest -q tests/                                     # CPU (interpreter) or GPU, picked automatically
 python bench_kv_shared_decode.py                     # GPU timing
 python tune_kv_shared_decode.py                      # GPU tuning sweep
 ```
@@ -63,7 +67,9 @@ The wrapper launches nothing else.
 - **Split-K (flash-decoding).** The split size is chosen automatically to fill the GPU about 2×, but with ≥256 tokens per split so the fp32 partials stay small. A small second kernel combines the partial `(acc, m, l)` results and handles empty splits.
 - **No host sync.** Pass `max_seq_len` (a Python int) so the wrapper doesn't need `seq_lens.max().item()`.
 - **Paged cache.** Tiles never cross a page, so each tile needs only one scalar block-table lookup.
-- **Two p-RoPE layouts.** `LAYOUT_HALF_SPLIT` is HF "proportional" RoPE, Gemma 4 global, pairs `(i, i+256)`. `LAYOUT_LEADING` uses pairs `(i, i+64)`.
+- **Two p-RoPE layouts** (`reference.RopeLayout`). `HALF_SPLIT` is HF "proportional" RoPE, Gemma 4 global, pairs `(i, i+256)`. `LEADING` uses pairs `(i, i+64)`.
+- **Exact RoPE angles.** `pos × inv_freq` is kept exact with one `fma` (product + rounding error) and reduced to [−π, π]
+  before sin/cos. A plain fp32 product is off by up to ~0.008 rad at position ~2e5, which matters with scale 1.0.
 
 ### The 640-value baseline
 To measure 512 against the paper's 640 like-for-like, the same kernel has a compile-time flag `KR_STORED`.
@@ -87,7 +93,7 @@ Per token, the kernel saves 512 × 2 B = 1 KB of HBM reads compared with K+V (25
 The architecture was confirmed against `transformers` 5.24.1 (`models/gemma4/modeling_gemma4.py`). With
 `attention_k_eq_v`, global layers have no `v_proj`. `v = v_norm(k_proj(x))` with no scale, `k = RoPE(k_norm(k_proj(x)))`
 where `k_norm` multiplies by `weight` directly, and RoPE is "proportional" (`partial_rotary_factor` 0.25, θ = 1e6,
-head_dim 512, 64 pairs `(i, i+256)`). **Attention scaling is 1.0**, so pass `sm_scale=1.0` (the wrapper's default is 1/√D).
+head_dim 512, 64 pairs `(i, i+256)`). **Attention scaling is 1.0**, so pass `sm_scale=1.0` (the argument is required, with no default).
 
 Of the Gemma 4 checkpoints, `gemma-4-12B`, `26B-A4B` and `31B` set `attention_k_eq_v: true`; `E2B` and `E4B` don't.
 `gemma-4-12B` fits a 48 GB GPU in bf16 (global layers: 16 query heads sharing 1 KV head).
@@ -109,7 +115,7 @@ is code-identical to `gemma4`'s, and the script patches both families. It loads 
 
 Self-test on CPU with a tiny random Gemma 4, including a KV-shared global layer (`--tiny-random unified` for the
 unified classes; `--model <dir> --device cpu` loads a saved small checkpoint through the real loading path):
-`TRITON_INTERPRET=1 python gemma4_e2e_check.py --tiny-random` passes, with 0.4% max layer error, 100% top-1 agreement,
+`TRITON_INTERPRET=1 python gemma4_e2e_check.py --tiny-random` passes (also run by `tests/test_e2e_tiny.py`), with 0.4% max layer error, 100% top-1 agreement,
 identical tokens, and 0 bytes of global K/V in HF's cache. With RoPE frequencies deliberately off by 1% it fails
 (110% layer error, 42% top-1).
 
@@ -119,7 +125,8 @@ The whole-model saving is smaller than 50%: sliding-window layers keep their own
 - **Cache write:** store `v = RMSNorm(W_k x)` only. Never compute or store `k`.
 - **Prefill** is compute-bound, so it can build `k` on the fly and use any standard attention kernel. Only the cache contents change.
 - `q` must already be RoPE'd at its own position, as usual. `w` is the *effective* k-norm multiplier. If the checkpoint uses the `x·(1+weight)` convention, pass `1 + weight`.
-- `sm_scale` defaults to `1/√D`. Pass the model's own value. Gemma 3/4-style q/k-norm models usually use `1.0`; check the config.
+- `sm_scale` is required. Pass the model's own value: Gemma 4 uses `1.0`. Other q/k-norm models may differ; check the config.
+- `max_seq_len` (a Python int) avoids a GPU→CPU sync, but it is trusted, not checked against `seq_lens`.
 
 ## Status
 - **Inside the real `google/gemma-4-12B`** (RTX 4090 24 GB, bf16, transformers 5.24.1, 1,024-token prompt + 128 decode
