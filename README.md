@@ -15,6 +15,8 @@ registers for the `P·V` accumulation. Each cached token is read from HBM exactl
   `kv_shared_decode` (512 values, v only) and `kv_kr640_decode` (640-value baseline), plus `build_kr640_cache`.
 - `test_kv_shared_decode.py`: correctness test against a PyTorch reference that builds K explicitly.
 - `bench_kv_shared_decode.py`: GPU benchmark, 512 vs 640 vs SDPA (`--no-sdpa` to skip SDPA).
+- `gemma4_e2e_check.py`: end-to-end check inside a real Gemma 4 model (Hugging Face `transformers`): layer outputs,
+  logits and generated tokens against stock HF, plus measured KV-cache memory. `--tiny-random` self-tests on CPU.
 - `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size); `python tune_kv_shared_decode.py 640` tunes the baseline.
 
 ```bash
@@ -80,6 +82,34 @@ SASS instructions (2,352 vs 6,272) and uses 45 KB of shared memory instead of 80
 ### Cost
 Per token, the kernel saves 512 × 2 B = 1 KB of HBM reads compared with K+V (256 B compared with the
 640-value layout). In exchange it adds 2 × 64-wide L2 re-reads, a few FMAs per rotary element, and two small K=64 dots.
+
+## Checking it inside a real Gemma 4
+The architecture was confirmed against `transformers` 5.24.1 (`models/gemma4/modeling_gemma4.py`). With
+`attention_k_eq_v`, global layers have no `v_proj`. `v = v_norm(k_proj(x))` with no scale, `k = RoPE(k_norm(k_proj(x)))`
+where `k_norm` multiplies by `weight` directly, and RoPE is "proportional" (`partial_rotary_factor` 0.25, θ = 1e6,
+head_dim 512, 64 pairs `(i, i+256)`). **Attention scaling is 1.0**, so pass `sm_scale=1.0` (the wrapper's default is 1/√D).
+
+Of the Gemma 4 checkpoints, `gemma-4-12B`, `26B-A4B` and `31B` set `attention_k_eq_v: true`; `E2B` and `E4B` don't.
+`gemma-4-12B` fits a 48 GB GPU in bf16 (global layers: 16 query heads sharing 1 KV head).
+
+```bash
+pip install -U "transformers>=5.24.1" huggingface_hub
+python gemma4_e2e_check.py --model google/gemma-4-12B --prompt-tokens 1024 --new-tokens 128
+```
+
+`gemma4_e2e_check.py` wraps `Gemma4TextAttention.forward`. For global K=V layers it keeps a paged v-only cache and
+calls the kernel during decode, using the layer's own `k_norm` weight and the model's own `inv_freq` and scaling.
+Sliding-window layers and prefill stay stock. It runs:
+1. **Layer check:** kernel vs HF attention output for every global layer at every decode step.
+2. **End-to-end:** teacher-forced logits vs stock HF (top-1 agreement, KL), plus a free-running greedy decode.
+3. **Lean run:** decodes with *no* global K/V in HF's cache, reporting measured cache bytes (1024 / 640 / 512) and peak GPU memory.
+
+Self-test on CPU with a tiny random Gemma 4, including a KV-shared global layer:
+`TRITON_INTERPRET=1 python gemma4_e2e_check.py --tiny-random` passes, with 0.4% max layer error, 100% top-1 agreement,
+identical tokens, and 0 bytes of global K/V in HF's cache. With RoPE frequencies deliberately off by 1% it fails
+(110% layer error, 42% top-1).
+
+The whole-model saving is smaller than 50%: sliding-window layers keep their own, window-capped K+V cache.
 
 ## Integration notes
 - **Cache write:** store `v = RMSNorm(W_k x)` only. Never compute or store `k`.
