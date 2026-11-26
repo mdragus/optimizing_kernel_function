@@ -101,7 +101,7 @@ def _kv_shared_decode_split_kernel(
         row = Cache + page * s_cp + (tok % PAGE)[:, None] * s_cs + kvh * s_ch
 
         if KR_STORED:
-            # 640-value baseline (the Gemma 4 report's 37.5% layout): k_R was rotated at write time and stored
+            # 640-value baseline (the row of arXiv:2611.23035): k_R was rotated at write time and stored
             # in front of v.  128 extra HBM values per token, no math.
             v = tl.load(row + 2 * N_PAIRS + offs_d[None, :], mask=mask_n[:, None], other=0.0)
             k_a = tl.load(row + offs_r[None, :], mask=mask_n[:, None], other=0.0)

@@ -2,7 +2,8 @@
 
 For each shape it times, with the same kernel design and settings:
   512  - this work: cache holds only v, k_R rebuilt in registers
-  640  - the 37.5% layout from the Gemma 4 report (arXiv:2607.02770): cache holds [k_R (128) | v (512)], k_R loaded
+  640  - the 640-value row of Bainsla, arXiv:2611.23035 (37.5% per the Gemma 4 report, arXiv:2607.02770):
+         cache holds [k_R (128) | v (512)], k_R loaded
   SDPA - PyTorch scaled_dot_product_attention on a materialised 1024-value K+V cache (weak reference:
          no fast path for head_dim=512; reported as OOM if it runs out of memory)
 GB/s is each kernel's own cache bytes / time.  "640/512" > 1 means the 512-value kernel is faster.

@@ -7,16 +7,24 @@ registers for the `P·V` accumulation. Each cached token is read from HBM exactl
 | layout | values / token / KV head | global-KV saving |
 |---|---|---|
 | standard K + V | 1024 | – |
-| k_R + v: the 384 unrotated key dims folded into the query [1] | 640 | 37.5 % |
+| k_R + v, read by stock kernels through two overlapping views [2] | 640 | 37.5 % [1] |
 | **this kernel (v only)** | **512** | **50 %** |
 
 All counts are values per **token** per KV head, not tokens. The 640-value layout follows directly from the Gemma 4
 design: on the 384 unrotated dims `k_U = w_U ⊙ v_U`, and `w_U` is a constant that folds into the query, so only the
 128 rotated key dims `k_R` need storing next to `v`. The Gemma 4 technical report [1] states that key-as-value reuse
-plus p-RoPE reduce the global KV cache by up to 37.5%. Going to 512 means rebuilding `k_R` from `v` for every cached
-token, because each token's rotation angle differs. That needs a custom kernel, which is what this repository is.
+plus p-RoPE reduce the global KV cache by up to 37.5%. Bainsla [2] stores this 640-value row in vLLM, reads it with
+unchanged attention kernels through two overlapping views, and measures the serving effect (Gemma 4 31B on A100).
+That paper leaves the 512-value row open (its §3, "Why not 512 values"): rebuilding `k_R` from `v` for every cached
+token needs a new kernel, because each token's rotation angle differs. That kernel is what this repository is.
 
 [1] Gemma Team, *Gemma 4 technical report*, arXiv:2607.02770, 2026. https://huggingface.co/papers/2607.02770
+[2] K. Bainsla, *Storing the Gemma 4 K=V Cache Once: Exact Global-KV Memory Savings in a Paged Serving Engine with
+    Unchanged Attention Kernels*, arXiv:2611.23035v2, 19 Nov 2026.
+
+Our 640-value baseline stores the same 640 values as [2] (`[k_A | k_B | v]` rather than its `[k_R | v_U | v_R]`) and
+reads them with this repository's kernel, not vLLM's. It isolates the cost of the layout; it does not reproduce [2]'s
+measurements.
 
 ## Files
 - `kv_shared_decode.py`: the split-K (flash-decoding) Triton kernel, the split-combine kernel and the Python wrappers
