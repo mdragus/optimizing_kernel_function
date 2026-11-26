@@ -268,7 +268,9 @@ def forward(model, ids, cache):
 @torch.no_grad()
 def decode(model, ids, n_new, mode, forced=None):
     """Greedy decode (or teacher-forced on `forced`). Returns tokens, per-step logits, peak mem, s/token, cache."""
-    State.reset(mode, ids.shape[1] + n_new + 1)
+    State.reset(mode, ids.shape[1] + n_new + 1)      # drops the previous run's v caches
+    import gc
+    gc.collect()
     sync = torch.cuda.synchronize if ids.is_cuda else (lambda: None)
     if ids.is_cuda:
         torch.cuda.empty_cache()
@@ -351,7 +353,8 @@ def main():
     del hf_cache
 
     # 2) kernel, teacher-forced on HF's tokens: layer check + logits check
-    _, k_logits, _, _, _ = decode(model, ids, args.new_tokens, "verify", forced=hf_toks)
+    _, k_logits, _, _, k_cache = decode(model, ids, args.new_tokens, "verify", forced=hf_toks)
+    del k_cache                                   # free its KV cache before the lean run (tight 24 GB GPUs)
     errs = [e for _, e in State.layer_err]
     calls = State.kernel_calls
     lp_hf, lp_k = F.log_softmax(hf_logits, -1), F.log_softmax(k_logits, -1)
