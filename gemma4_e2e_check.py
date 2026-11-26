@@ -395,7 +395,7 @@ def main():
     per_tok = len(producing) * n_kv * head_dim * (2 if args.dtype != torch.float32 else 4)
     print(f"    stock HF  K+V (1024 values/token/head): "
           f"{(hf_kv / 2**20) if hf_kv is not None else float('nan'):9.2f} MiB   (expected {2*per_tok*toks_total/2**20:.2f})")
-    print(f"    paper     k_R+v (640):                  {1.25*per_tok*toks_total/2**20:9.2f} MiB   (computed)")
+    print(f"    k_R + v   (640, Gemma 4 report's 37.5%):  {1.25*per_tok*toks_total/2**20:9.2f} MiB   (computed)")
     print(f"    this work v only (512):                 {v_bytes/2**20:9.2f} MiB   (measured)")
     print(f"    global K/V left in HF's cache during the lean run: "
           f"{(lean_hf_global or 0)/2**20:.2f} MiB (should be 0)")

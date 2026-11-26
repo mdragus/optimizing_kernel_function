@@ -20,6 +20,31 @@ gpu_only = pytest.mark.skipif(DEVICE != "cuda", reason="needs a CUDA GPU (not th
 bf16_needs_gpu = pytest.mark.skipif(DEVICE != "cuda", reason="Triton interpreter bf16 dot bug")
 
 
+def _fma_rounds_once():
+    """Some Triton interpreter versions (e.g. 3.4) emulate tl.fma as x*y + z, rounding twice. GPUs round once, and
+    the kernel's exact RoPE-angle trick depends on it, so its precision test needs a single-rounding fma."""
+    if DEVICE == "cuda":
+        return True
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def probe(X, Out):
+        x = tl.load(X)
+        p = x * x
+        tl.store(Out, tl.fma(x, x, -p))       # exact rounding error of x*x: nonzero iff fma rounds once
+
+    x = torch.tensor([1.0 + 2.0 ** -12], dtype=torch.float32)
+    out = torch.zeros(1)
+    probe[(1,)](x, out)
+    return out.item() != 0.0
+
+
+FMA_ROUNDS_ONCE = _fma_rounds_once()
+needs_exact_fma = pytest.mark.skipif(not FMA_ROUNDS_ONCE,
+                                     reason="this Triton interpreter emulates fma with two roundings (GPUs don't)")
+
+
 @pytest.fixture
 def device():
     return DEVICE

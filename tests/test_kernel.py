@@ -4,7 +4,7 @@ import math
 import pytest
 import torch
 
-from conftest import DEVICE, bf16_needs_gpu, gpu_only
+from conftest import DEVICE, bf16_needs_gpu, gpu_only, needs_exact_fma
 from kv_shared_decode import kv_kr640_decode, kv_shared_decode, _combine_splits_kernel
 from reference import RopeLayout, attention_reference, build_kr640_cache
 
@@ -73,12 +73,20 @@ CASES = [
      dict(page=64)),                                            # 63 splits > SPLIT_BLOCK (16)
     ("auto_split_no_sync", (2, 32, 4, [3000, 700], RopeLayout.HALF_SPLIT), dict(max_seq_len=3000),
      dict(page=64)),
-    ("positions_200k", (1, 8, 1, [300], RopeLayout.HALF_SPLIT), dict(tokens_per_split=64),
-     dict(pos_base=200_000)),                                   # range-reduced RoPE angles
+    pytest.param("positions_200k", (1, 8, 1, [300], RopeLayout.HALF_SPLIT), dict(tokens_per_split=64),
+                 dict(pos_base=200_000), marks=needs_exact_fma),    # exact, range-reduced RoPE angles
 ]
 
 
-@pytest.mark.parametrize("shape,kw,case_kw", [c[1:] for c in CASES], ids=[c[0] for c in CASES])
+def _params(cases):
+    for c in cases:
+        if hasattr(c, "values"):                               # pytest.param(...): keep its marks
+            yield pytest.param(*c.values[1:], id=c.values[0], marks=c.marks)
+        else:
+            yield pytest.param(*c[1:], id=c[0])
+
+
+@pytest.mark.parametrize("shape,kw,case_kw", list(_params(CASES)))
 def test_matches_reference_fp16(shape, kw, case_kw):
     B, Hq, Hkv, lens, layout = shape
     c = make_case(B, Hq, Hkv, lens, layout, torch.float16, **case_kw)

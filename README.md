@@ -7,8 +7,16 @@ registers for the `P·V` accumulation. Each cached token is read from HBM exactl
 | layout | values / token / KV head | global-KV saving |
 |---|---|---|
 | standard K + V | 1024 | – |
-| arXiv:2611.23035 (k_R + v, overlapping views) | 640 | 37.5 % |
+| k_R + v: the 384 unrotated key dims folded into the query [1] | 640 | 37.5 % |
 | **this kernel (v only)** | **512** | **50 %** |
+
+All counts are values per **token** per KV head, not tokens. The 640-value layout follows directly from the Gemma 4
+design: on the 384 unrotated dims `k_U = w_U ⊙ v_U`, and `w_U` is a constant that folds into the query, so only the
+128 rotated key dims `k_R` need storing next to `v`. The Gemma 4 technical report [1] states that key-as-value reuse
+plus p-RoPE reduce the global KV cache by up to 37.5%. Going to 512 means rebuilding `k_R` from `v` for every cached
+token, because each token's rotation angle differs. That needs a custom kernel, which is what this repository is.
+
+[1] Gemma Team, *Gemma 4 technical report*, arXiv:2607.02770, 2026. https://huggingface.co/papers/2607.02770
 
 ## Files
 - `kv_shared_decode.py`: the split-K (flash-decoding) Triton kernel, the split-combine kernel and the Python wrappers
@@ -72,7 +80,7 @@ The wrapper launches nothing else.
   before sin/cos. A plain fp32 product is off by up to ~0.008 rad at position ~2e5, which matters with scale 1.0.
 
 ### The 640-value baseline
-To measure 512 against the paper's 640 like-for-like, the same kernel has a compile-time flag `KR_STORED`.
+To measure 512 against the 640-value layout like-for-like, the same kernel has a compile-time flag `KR_STORED`.
 With it set, the cache row is `[k_A (64) | k_B (64) | v (512)]`, where the rotated key dims were computed when the token
 was written (`build_kr640_cache`). The loop then *loads* `k_A`/`k_B` instead of rebuilding them. Everything else is
 identical: tiles, dots, softmax, splits and launch settings. The two runs differ only in cache layout:
