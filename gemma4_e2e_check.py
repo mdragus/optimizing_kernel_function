@@ -22,9 +22,11 @@ Self-test on CPU with a tiny random Gemma 4 (no weights needed; uses the Triton 
 """
 import argparse
 import math
+import os
+import sys
 import time
 
-import sys
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # less fragmentation on tight GPUs
 
 import torch
 import torch.nn.functional as F
@@ -199,6 +201,16 @@ def load(args):
         print("note: `accelerate` not installed; loading into CPU RAM first, then moving to the device "
               "(pip install accelerate to load straight to the GPU)")
         model = cls.from_pretrained(args.model, dtype=args.dtype).to(args.device)
+    # text-only check: keep the image/audio encoders in CPU RAM to leave GPU memory for the KV cache
+    moved = []
+    for name, mod in model.named_modules():
+        if name.split(".")[-1] in ("embed_vision", "embed_audio", "vision_tower", "audio_tower") and mod is not None \
+                and not any(name.startswith(m + ".") for m in moved):
+            mod.to("cpu")
+            moved.append(name)
+    if moved and args.device == "cuda":
+        torch.cuda.empty_cache()
+        print(f"moved to CPU (unused for text): {', '.join(moved)}")
     try:
         tok = AutoTokenizer.from_pretrained(args.model)
     except (OSError, ValueError) as e:
@@ -243,7 +255,7 @@ def prompt_ids(args, tok, device, vocab):
 
 
 def forward(model, ids, cache):
-    kw = {"input_ids": ids, "use_cache": True}
+    kw = {"input_ids": ids, "use_cache": True, "logits_to_keep": 1}   # only the last position's logits
     if cache is not None:
         kw["cache"] = cache
     out = model(**kw)
@@ -327,7 +339,8 @@ def main():
           f"rotary pairs: {n_pairs}, attention scaling: {kv_layers[0].scaling}")
     if args.device == "cuda":
         weights = torch.cuda.memory_allocated()
-        print(f"weights on GPU: {weights / 2**30:.2f} GiB")
+        total = torch.cuda.get_device_properties(0).total_memory
+        print(f"weights on GPU: {weights / 2**30:.2f} GiB of {total / 2**30:.1f} GiB")
 
     ids = prompt_ids(args, tok, args.device, tc.vocab_size)
     print(f"prompt: {ids.shape[1]} tokens, decoding {args.new_tokens} new tokens\n")
