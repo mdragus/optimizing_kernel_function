@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemma4-kv512"
+version = "0.1.0"
+description = "512-value KV cache for Gemma 4 K=V global layers: fused Triton decode kernel and a vLLM plugin"
+requires-python = ">=3.10"
+dependencies = ["torch", "triton"]
+
+[project.entry-points."vllm.general_plugins"]
+# vLLM runs this in every process; it does nothing unless GEMMA4_KV512=1
+gemma4_kv512 = "vllm_kv512.plugin:register"
+
+[tool.setuptools]
+py-modules = ["kv_shared_decode", "reference"]
+packages = ["vllm_kv512"]

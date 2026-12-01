@@ -39,6 +39,9 @@ measurements.
 - `bench_kv_shared_decode.py`: GPU benchmark, 512 vs 640 vs SDPA (`--no-sdpa` to skip SDPA).
 - `gemma4_e2e_check.py`: end-to-end check inside a real Gemma 4 model (Hugging Face `transformers`): layer outputs,
   logits and generated tokens against stock HF, plus measured KV-cache memory. `--tiny-random` self-tests on CPU.
+- `vllm_kv512/`, `pyproject.toml`, `vllm_compare.py`: a vLLM 0.34 plugin (prototype, eager mode) that stores v only
+  for Gemma 4's global K=V layers and decodes them with the kernel; see `docs/vllm_integration.md` for how each
+  change fits into vLLM, with diagrams.
 - `chat.py`: ask a Gemma 4 K=V instruct model questions with the kernel on (or `--stock`); see below.
 - `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size); `python tune_kv_shared_decode.py 640` tunes the baseline.
 
