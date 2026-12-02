@@ -41,7 +41,8 @@ measurements.
   logits and generated tokens against stock HF, plus measured KV-cache memory. `--tiny-random` self-tests on CPU.
 - `vllm_kv512/`, `pyproject.toml`, `vllm_compare.py`: a vLLM 0.34 plugin (prototype, eager mode) that stores v only
   for Gemma 4's global K=V layers and decodes them with the kernel; see `docs/vllm_integration.md` for how each
-  change fits into vLLM, with diagrams.
+  change fits into vLLM, with diagrams. It is fail-closed: `vllm_kv512/guard.py` checks the served model
+  (allowlist, load-time probes of its own RoPE/projection/norms, sampled runtime key checks) and falls back to stock.
 - `chat.py`: ask a Gemma 4 K=V instruct model questions with the kernel on (or `--stock`); see below.
 - `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size); `python tune_kv_shared_decode.py 640` tunes the baseline.
 

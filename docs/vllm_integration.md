@@ -114,6 +114,37 @@ vLLM sizes the KV pool from each layer's spec. Bytes per token per KV head = `st
  ─► the decode path syncs once per layer (query_start_loc to CPU) and allocates per call: eager mode only.
 ```
 
+## 7. Fail-closed checks: the kernel only runs where its assumptions are proven
+
+The kernel assumes the model's key is `RoPE(w ⊙ v)` with a specific RoPE. Tests only cover the models they run on,
+so the plugin checks **the model it is actually serving** and falls back to stock attention when in doubt
+(`vllm_kv512/guard.py`, no vLLM import; tested against Hugging Face's Gemma 4 and deliberately altered models).
+
+```
+ 1. MODEL BUILD (allowlist)            Gemma4Attention.__init__ ─► guard.allowlist(config)
+      only verified configurations       Gemma 4, K=V, head_dim 512, proportional p-RoPE  ─► KV512Attention
+      get the new layer                  anything else (e.g. a "gemma5", other RoPE)       ─► stock Attention
+                                         GEMMA4_KV512_FORCE=1 skips this step only
+
+ 2. WEIGHTS LOADED (load-time checks)  vLLM: process_weights_after_loading, children first, BEFORE memory planning
+      probe the layer's own code         check_rope:   feed unit vectors through the layer's rotary_emb at positions
+      and weights                                      1..200,003; require disjoint 2-D rotations, angle =
+                                                       position × inv_freq, a pair layout the kernel supports
+                                                       (the measured layout is what the kernel then uses)
+                                         check_k_eq_v: K and V slots of the fused projection agree;
+                                                       k_norm(x) == w ⊙ v_norm(x)
+      pass ─► stays on;  fail ─► kv512_disable(reason): stock K+V spec, stock write, stock attention
+                                 (GEMMA4_KV512_STRICT=1 raises instead)
+
+ 3. SERVING (runtime check)            KV512Impl.forward receives vLLM's own key for the new tokens
+      vLLM's key is ground truth         guard.check_keys(key, v, positions): key == RoPE(w ⊙ v)?
+                                         GEMMA4_KV512_CHECK = sampled (default: first 16 steps per layer, then
+                                         every 256th) | always | off.   mismatch ─► RuntimeError (never served)
+```
+
+The Hugging Face tools (`gemma4_e2e_check.py`, `chat.py`) run steps 1 and 2 with Hugging Face adapters and refuse
+to use the kernel on a model that fails them.
+
 ## Not covered yet
 - CUDA graphs (needs preallocated buffers and no CPU syncs), a real prefill kernel, speculative decoding.
 - FP8 KV cache, KV-sharing consumer layers (Gemma 4 12B has none), prefix caching, KV transfer and offload.

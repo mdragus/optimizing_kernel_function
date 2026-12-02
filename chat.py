@@ -102,6 +102,12 @@ def main():
     if not getattr(tc, "attention_k_eq_v", False) and not args.stock:
         sys.exit(f"{args.model} does not use K=V global attention; the kernel does not apply (try --stock)")
     E.setup_rope(model)
+    if not args.stock:
+        try:
+            n = E.verify_model(model)
+        except E.guard.Unsupported as e:
+            sys.exit(f"refusing to run the kernel on {args.model}: {e} (use --stock)")
+        print(f"load-time checks passed for {n} global K=V layers")
     # global layers that own a cache (KV-sharing consumers reuse another layer's)
     global_layers = [m.layer_idx for m in model.modules()
                      if isinstance(m, E.ATTN_CLASSES) and not m.is_sliding and not m.is_kv_shared_layer]

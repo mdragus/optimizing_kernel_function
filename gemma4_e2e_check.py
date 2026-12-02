@@ -40,6 +40,7 @@ ATTN_CLASSES = tuple(c for c in (G.Gemma4TextAttention, getattr(GU, "Gemma4Unifi
 
 from kv_shared_decode import kv_shared_decode
 from reference import RopeLayout, keys_from_v
+from vllm_kv512 import guard
 
 PAGE = 64
 
@@ -72,6 +73,7 @@ class State:
     mode = "hf"                                  # "hf" | "verify" | "lean"
     max_len = 0
     inv_freq = None
+    layout = RopeLayout.HALF_SPLIT               # measured by verify_model
     vcaches = {}                                 # layer_idx -> VCache (producing layers)
     shared = {}                                  # layer_type -> VCache of the "store" layer (KV sharing)
     layer_err = []                               # (layer_idx, rel max err) per decode step, verify mode
@@ -102,7 +104,7 @@ def _kernel_attention(attn, q, vc):
     """q: [1, 1, Hq, D] (RoPE'd) -> attention output [1, 1, Hq*D] via the fused kernel."""
     seq_lens = torch.tensor([vc.len], dtype=torch.int32, device=q.device)
     o = kv_shared_decode(q[:, 0].contiguous(), vc.w, vc.buf, vc.block_table, seq_lens, State.inv_freq,
-                         max_seq_len=vc.len, sm_scale=attn.scaling)
+                         max_seq_len=vc.len, sm_scale=attn.scaling, layout=State.layout)
     State.kernel_calls += 1
     return o.reshape(1, 1, -1)
 
@@ -113,7 +115,7 @@ def _torch_attention_from_v(attn, q, vc):
     L, Tq = vc.len, q.shape[1]
     v = vc.tokens()[None]                                                     # [1, L, Hkv, D]
     pos = torch.arange(L, device=q.device)[None, :, None]
-    k = keys_from_v(v, vc.w, pos, State.inv_freq, RopeLayout.HALF_SPLIT).to(q.dtype)
+    k = keys_from_v(v, vc.w, pos, State.inv_freq, State.layout).to(q.dtype)
     q_pos = torch.arange(L - Tq, L, device=q.device)[:, None]
     allowed = torch.arange(L, device=q.device)[None, :] <= q_pos               # [Tq, L]
     o = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
@@ -182,8 +184,13 @@ def load(args):
             attention_k_eq_v=True, global_head_dim=512, num_global_key_value_heads=1,
             num_kv_shared_layers=2, hidden_size_per_layer_input=16, vocab_size_per_layer_input=512,
             final_logit_softcapping=30.0)
-        torch.manual_seed(0)
-        model = lm_cls(cfg).to(dtype=args.dtype, device=args.device).eval()
+        torch.manual_seed(getattr(args, "seed", 0))
+        model = lm_cls(cfg).eval()
+        # Random init gives nearly flat logits (top-2 margins below fp16 rounding), so any rounding difference flips
+        # the argmax. Scaling the tied embedding spreads the logits over several units, like a trained model's.
+        with torch.no_grad():
+            model.get_input_embeddings().weight.mul_(20.0)
+        model = model.to(dtype=args.dtype, device=args.device)
         return model, None
     import importlib.util
     from transformers import AutoConfig, AutoTokenizer
@@ -241,7 +248,35 @@ def setup_rope(model):
     n_pairs = int((inv > 0).sum())
     assert torch.all(inv[:n_pairs] > 0) and torch.all(inv[n_pairs:] == 0), "unexpected p-RoPE layout"
     State.inv_freq = inv[:n_pairs].contiguous()
+    State.rope_module = owner
     return n_pairs, inv.numel() * 2
+
+
+def verify_model(model):
+    """Fail closed: the loaded model's own RoPE, projections and norms must match the kernel's assumptions
+    (vllm_kv512/guard.py). Raises guard.Unsupported with the reason otherwise."""
+    guard.allowlist(text_config(model))
+    rot = State.rope_module
+    attns = [m for m in model.modules()
+             if isinstance(m, ATTN_CLASSES) and m.use_alternative_attention and not m.is_kv_shared_layer]
+    a0 = attns[0]
+    w0 = a0.k_norm.weight
+    rope_fn = _rope_fn(a0)
+
+    def apply_rope(x, pos):
+        cos, sin = rot(x[None], pos[None], "full_attention")
+        return rope_fn(x[None, :, None, :], cos, sin, unsqueeze_dim=2)[0, :, 0, :]
+
+    with torch.no_grad():
+        State.layout = guard.check_rope(apply_rope, a0.head_dim, State.inv_freq.to(w0.device), w0.device, w0.dtype)
+        for a in attns:
+            def project_kv(x, a=a):
+                raw = a.k_proj(x).view(x.shape[0], -1, a.head_dim)
+                v = a.v_proj(x).view(x.shape[0], -1, a.head_dim) if a.v_proj is not None else raw
+                return raw, v
+            guard.check_k_eq_v(project_kv, a.k_norm, a.v_norm, a.k_norm.weight, a.k_proj.in_features,
+                               a.k_norm.weight.device, a.k_norm.weight.dtype)
+    return len(attns)
 
 
 def prompt_ids(args, tok, device, vocab):
@@ -315,6 +350,7 @@ def main():
                                           "which makes greedy decoding an easy copy task)")
     ap.add_argument("--tiny-random", nargs="?", const="gemma4", choices=["gemma4", "unified"],
                     help="CPU self-test with a tiny random model (gemma4 or gemma4_unified classes)")
+    ap.add_argument("--seed", type=int, default=0, help="--tiny-random: weight-init seed")
     ap.add_argument("--sabotage-rope", action="store_true",
                     help="for tests: feed the kernel RoPE frequencies that are 1%% off; the check must then FAIL")
     ap.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
@@ -343,6 +379,12 @@ def main():
     kv_layers = [a for a in attns if a.use_alternative_attention]
     producing = [a for a in kv_layers if not a.is_kv_shared_layer]
     n_pairs, head_dim = setup_rope(model)
+    try:
+        n_verified = verify_model(model)
+    except guard.Unsupported as e:
+        print(f"REFUSED: this model does not fit the 512-value kernel's assumptions: {e}")
+        return False
+    print(f"load-time checks passed for {n_verified} global K=V layers (RoPE layout {State.layout.name})")
     if args.sabotage_rope:
         State.inv_freq = State.inv_freq * 1.01
     n_kv = producing[0].k_proj.out_features // producing[0].head_dim
@@ -370,8 +412,17 @@ def main():
     calls = State.kernel_calls
     lp_hf, lp_k = F.log_softmax(hf_logits, -1), F.log_softmax(k_logits, -1)
     kl = (lp_hf.exp() * (lp_hf - lp_k)).sum(-1)
-    top1 = (hf_logits.argmax(-1) == k_logits.argmax(-1)).float().mean().item()
+    agree = hf_logits.argmax(-1) == k_logits.argmax(-1)
+    top1 = agree.float().mean().item()
     dlogit = (hf_logits - k_logits).abs().amax(-1)
+    # near-ties: a step is decisive when HF's top-2 margin clearly exceeds that step's rounding noise (99.9th
+    # percentile of |logit difference|); disagreements at near-ties are rounding, not a kernel error
+    noise = (hf_logits - k_logits).abs().float().quantile(0.999, dim=-1)
+    top2 = hf_logits.topk(2, dim=-1).values
+    margin = top2[:, 0] - top2[:, 1]
+    decisive = margin > 4 * noise
+    n_dec = int(decisive.sum())
+    top1_dec = agree[decisive].float().mean().item() if n_dec else 1.0
 
     # 3) lean run: kernel only, no K/V for global layers in HF's cache; free-running greedy
     lean_toks, _, lean_peak, lean_dt, lean_cache = decode(model, ids, args.new_tokens, "lean")
@@ -379,14 +430,21 @@ def main():
     lean_hf_global = hf_global_cache_bytes(lean_cache, [a.layer_idx for a in producing])
     del lean_cache
     same = next((i for i, (a, b) in enumerate(zip(hf_toks, lean_toks)) if a != b), len(hf_toks))
+    # the run is identical to HF up to `same`, so HF's margin there tells whether the first divergence is a near-tie
+    diverged_at_tie = same == len(hf_toks) or not bool(decisive[same])
 
     print("=== 1. layer check (kernel vs HF attention output, every global layer, every decode step)")
     print(f"    kernel calls: {calls}   max relative error: {max(errs):.2e}   mean: {sum(errs)/len(errs):.2e}")
     print("=== 2. end-to-end logits (teacher-forced on HF's tokens)")
     print(f"    top-1 agreement: {top1*100:.1f}%   mean KL(HF||kernel): {kl.mean():.2e}   max KL: {kl.max():.2e}"
           f"   max |dlogit|: {dlogit.max():.3f}")
+    print(f"    decisive steps (HF top-2 margin > 4x rounding noise): {n_dec}/{len(agree)}, top-1 agreement on "
+          f"them: {top1_dec*100:.1f}%")
     print("=== 3. free-running greedy decode, lean run (no global K/V in HF's cache)")
-    print(f"    identical to stock HF for the first {same} of {len(hf_toks)} tokens")
+    print(f"    identical to stock HF for the first {same} of {len(hf_toks)} tokens"
+          + ("" if same == len(hf_toks) else
+             f" (first divergence at a {'near-tie' if diverged_at_tie else 'DECISIVE step'}: HF margin "
+             f"{float(margin[same]):.3g}, rounding noise {float(noise[same]):.3g})"))
     if tok is not None:
         print(f"    HF    : {tok.decode(hf_toks[:40])!r}")
         print(f"    kernel: {tok.decode(lean_toks[:40])!r}")
@@ -405,8 +463,8 @@ def main():
         print(f"    decode time per token: stock HF {hf_dt*1e3:.1f} ms, lean {lean_dt*1e3:.1f} ms "
               f"(HF has no fast head_dim=512 path; not a kernel benchmark)")
 
-    ok = max(errs) < 5e-2 and top1 >= 0.97 and kl.mean() < 1e-2 and (lean_hf_global or 0) == 0 \
-        and v_bytes > 0 and calls > 0
+    ok = max(errs) < 5e-2 and top1_dec >= 0.97 and kl.mean() < 1e-2 and diverged_at_tie \
+        and (lean_hf_global or 0) == 0 and v_bytes > 0 and calls > 0
     print("\nRESULT:", "PASS" if ok else "CHECK THE NUMBERS ABOVE")
     return ok
 

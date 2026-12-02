@@ -43,7 +43,10 @@ def test_chat_kernel_matches_stock(tmp_path):
     cfg = Gemma4UnifiedConfig(text_config=text, vision_config=dict(hidden_size=32, intermediate_size=64,
                               num_hidden_layers=1, num_attention_heads=2, head_dim=16))
     torch.manual_seed(0)
-    GU.Gemma4UnifiedForConditionalGeneration(cfg).to(torch.float16).save_pretrained(tmp_path)
+    model = GU.Gemma4UnifiedForConditionalGeneration(cfg)
+    with torch.no_grad():                    # decisive logits: random init leaves near-ties that rounding can flip
+        model.get_input_embeddings().weight.mul_(20.0)
+    model.to(torch.float16).save_pretrained(tmp_path)
 
     def tokens(*extra):
         env = dict(os.environ, TRITON_INTERPRET="1")
