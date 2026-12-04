@@ -43,6 +43,11 @@ measurements.
   for Gemma 4's global K=V layers and decodes them with the kernel; see `docs/vllm_integration.md` for how each
   change fits into vLLM, with diagrams. It is fail-closed: `vllm_kv512/guard.py` checks the served model
   (allowlist, load-time probes of its own RoPE/projection/norms, sampled runtime key checks) and falls back to stock.
+- `check_4090.py`: one command that checks the kernel and the vLLM plugin on a GPU (written for an RTX 4090): no
+  register spills in the kernels compiled there, bandwidth at Gemma 4 12B shapes, 512 vs 640, plugin verified,
+  KV capacity, answers vs stock, decode speed vs stock. Prints PASS/FAIL per check.
+- `check_spills.py`: registers, spills and shared memory of the kernels for sm_89 / sm_80 / sm_90, compiled offline
+  with Triton's bundled ptxas (no GPU needed; run in CI by `tests/test_spills.py`).
 - `chat.py`: ask a Gemma 4 K=V instruct model questions with the kernel on (or `--stock`); see below.
 - `tune_kv_shared_decode.py`: GPU tuning sweep (`block_n`, `num_warps`, `num_stages`, split size); `python tune_kv_shared_decode.py 640` tunes the baseline.
 
